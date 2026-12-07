@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+venv/
+env/
+
+# Data and outputs (never commit)
+results/
+data/*
+!data/README.md
+!data/checksums.md5
+*.nii
+*.nii.gz
+*.dcm
+*.npy
+*.npz
+*.pt
+*.pth
+*.tar.gz
+*.zip
+
+# HPC logs
+slurm/logs/
+*.out
+*.err
