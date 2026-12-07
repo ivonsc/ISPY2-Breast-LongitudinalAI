@@ -86,6 +86,8 @@ def delong_test(y, p1, p2):
     v10 = 1 - (tz[:, m:] - ty) / m
     cov = np.cov(v01) / m + np.cov(v10) / n
     var = cov[0, 0] + cov[1, 1] - 2 * cov[0, 1]
+    if var <= 1e-12:                       # identical (or near-identical) rankings
+        return float(aucs[0]), float(aucs[1]), 1.0
     z = (aucs[0] - aucs[1]) / np.sqrt(var)
     return float(aucs[0]), float(aucs[1]), float(2 * stats.norm.sf(abs(z)))
 
