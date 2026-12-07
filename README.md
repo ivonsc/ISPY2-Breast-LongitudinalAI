@@ -1,4 +1,4 @@
-# ISPY2 pCR — Longitudinal Privileged Learning (OJEMB extension)
+# ISPY2-Breast-LongitudinalAI
 
 Code for the journal extension (IEEE OJEMB Special Issue on *Multimodal Data Fusion and Digital
 Twins for Next-Generation Computer-Based Medical Systems*) of:
@@ -70,4 +70,4 @@ python -m pytest tests/                 # quick local checks
 
 ## License
 
-Research use only. Not for clinical use.
+MIT License (see `LICENSE`). Research use only; not intended for clinical use.
