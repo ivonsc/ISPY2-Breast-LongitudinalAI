@@ -1,0 +1,38 @@
+# Default experiment configuration. Override per run with --config or CLI flags.
+run_name: default
+seeds: [0, 1, 2, 3, 4]
+
+data:
+  root: ${DATA_ROOT}
+  metadata: breastdcedl/metadata/BreastDCEDL_metadata_min_crop.csv
+  cohort_filter: "ISPY2|ACRIN"          # same as CBMS
+  split_codes: {train: 0, val: 2, test: 1}
+  clinical_features: [age, menopause, tum_vol, HR, HER2, TripleNeg]
+  visits: [T0, T1, T2, T3]
+  k_slices: 3                            # z-1, z, z+1 (2.5D, as CBMS)
+  phases: [pre, post_early, post_late]
+
+cnn:
+  in_channels: 9
+  dropout: 0.5
+  lr: 1.0e-4
+  batch_size: 8
+  max_epochs: 60
+  scheduler_patience: 10
+  cbms_weights: weights/unimodal_mri_cnn.pth
+
+teacher:
+  visit_pooling: concat                  # concat | mean
+  classifier: logreg                     # logreg | mlp
+  C_grid: [0.01, 0.1, 1, 10]
+
+student:
+  init_from_cbms: true
+  distill_lambda_grid: [0.0, 0.25, 0.5, 1.0]   # 0.0 = no distillation (ablation)
+  temperature: 2.0
+  aux_future_embedding: false            # optional auxiliary task
+
+evaluation:
+  n_bootstrap: 2000
+  threshold: youden_on_val
+  subtypes: [HRposHER2neg, HER2pos, TripleNeg]
