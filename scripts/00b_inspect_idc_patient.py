@@ -1,8 +1,11 @@
 """Step 0b — Download ONE I-SPY2 patient (T0–T3, cropped DCE + mask) from IDC and print a short
-text report of the DICOM structure (phases, timing, geometry, mask).
+text report of the DICOM structure (phases, timing, geometry, mask). Used once, locally, to
+design the conversion step (02). Downloads ~0.3–0.5 GB.
 
 Usage:
+    pip install idc-index pydicom
     python scripts/00b_inspect_idc_patient.py --out ~/idc_test > idc_report.txt
+    (then share idc_report.txt)
 """
 import argparse
 import collections
@@ -25,7 +28,7 @@ def describe_series(folder):
     print(f"    files: {len(files)}")
     hdrs = [pydicom.dcmread(f, stop_before_pixels=True) for f in files]
     h = hdrs[0]
-    print(f"    SOPClass: {h.SOPClassUID.name if g(h, 'SOPClassUID') else '?'}")
+    print(f"    SOPClass: {g(h, 'SOPClassUID', '?').name if g(h, 'SOPClassUID') else '?'}")
     print(f"    Rows x Cols: {g(h, 'Rows')} x {g(h, 'Columns')} | NumberOfFrames: {g(h, 'NumberOfFrames', 1)}")
     print(f"    PixelSpacing: {g(h, 'PixelSpacing')} | SliceThickness: {g(h, 'SliceThickness')}")
     print(f"    ImageOrientationPatient: {g(h, 'ImageOrientationPatient')}")
@@ -52,7 +55,7 @@ def describe_series(folder):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--pid", help="PatientID (default: first patient with T0-T3)")
+    ap.add_argument("--pid", help="PatientID (default: first patient with T0–T3)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 

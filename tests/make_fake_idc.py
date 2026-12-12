@@ -1,0 +1,95 @@
+"""Create a tiny fake IDC download (same structure as the real I-SPY2 'uni-lateral cropped' series)
+to test step 02 without real data. A bright sphere = tumour; the SEG marks it.
+
+    python tests/make_fake_idc.py /tmp/fake_idc
+"""
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.sequence import Sequence
+from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, SegmentationStorage, generate_uid
+
+IOP = [-1, 0, 0, 0, -1, 0]
+N_T, N_Z, H = 8, 20, 64
+
+
+def _base(sop_class):
+    ds = Dataset()
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds.file_meta.MediaStorageSOPClassUID = sop_class
+    ds.SOPClassUID = sop_class
+    ds.SOPInstanceUID = generate_uid()
+    ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+    ds.Rows = ds.Columns = H
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.PixelRepresentation = 0
+    return ds
+
+
+def make_visit(root, pid, visit, z0, centre_z, rng):
+    study, s_dce, s_seg = generate_uid(), generate_uid(), generate_uid()
+    dce_dir = os.path.join(root, pid, study, f"MR_{s_dce}")
+    seg_dir = os.path.join(root, pid, study, f"SEG_{s_seg}")
+    os.makedirs(dce_dir)
+    os.makedirs(seg_dir)
+    zz, yy, xx = np.mgrid[:N_Z, :H, :H]
+    tumour = ((zz - centre_z) ** 2 * 4 + (yy - 32) ** 2 + (xx - 30) ** 2) < 100
+    # z positions: with IOP [-1,0,0,0,-1,0] the normal is +z, so position = z coordinate
+    zpos = [z0 + 2.0 * i for i in range(N_Z)]
+    order = rng.permutation(N_T * N_Z)          # files in random order, like a real download
+    for n, idx in enumerate(order):
+        t, z = divmod(int(idx), N_Z)
+        ds = _base(MRImageStorage)
+        ds.Modality = "MR"
+        ds.ImageOrientationPatient = IOP
+        ds.ImagePositionPatient = [10.0, 20.0, zpos[z]]
+        ds.PixelSpacing = [0.6055, 0.6055]
+        ds.SliceThickness = 2
+        ds.TemporalPositionIdentifier = t
+        ds.NumberOfTemporalPositions = N_T - 1
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 16, 15
+        img = (100 + 1000 * tumour[z] * (t > 0) * (1 + 0.1 * t) + 10 * t).astype(np.uint16)
+        ds.PixelData = img.tobytes()
+        ds.save_as(os.path.join(dce_dir, f"{n:04d}.dcm"), enforce_file_format=True)
+    seg = _base(SegmentationStorage)
+    seg.Modality = "SEG"
+    seg.SegmentationType = "FRACTIONAL"
+    seg.MaximumFractionalValue = 255
+    seg.BitsAllocated, seg.BitsStored, seg.HighBit = 8, 8, 7
+    seg.NumberOfFrames = N_Z
+    shared = Dataset()
+    po = Dataset()
+    po.ImageOrientationPatient = IOP
+    shared.PlaneOrientationSequence = Sequence([po])
+    seg.SharedFunctionalGroupsSequence = Sequence([shared])
+    frames = []
+    for z in reversed(range(N_Z)):              # frames in reverse order, to test the mapping
+        fg, pp = Dataset(), Dataset()
+        pp.ImagePositionPatient = [10.0, 20.0, zpos[z]]
+        fg.PlanePositionSequence = Sequence([pp])
+        frames.append(fg)
+    seg.PerFrameFunctionalGroupsSequence = Sequence(frames)
+    seg.PixelData = (tumour[::-1].astype(np.uint8) * 255).tobytes()
+    seg.save_as(os.path.join(seg_dir, "seg.dcm"), enforce_file_format=True)
+    return [dict(PatientID=pid, visit=visit, series_type=t, collection_id="fake", StudyInstanceUID=study,
+                 SeriesInstanceUID=s, SeriesDescription="", instanceCount=0, series_size_MB=0)
+            for t, s in [("dce", s_dce), ("mask", s_seg)]]
+
+
+def main(root):
+    rng = np.random.default_rng(0)
+    rows = []
+    for p in range(2):
+        for v, (z0, cz) in zip(["T0", "T1", "T2", "T3"], [(-70, 8), (-90, 10), (-100, 11), (-75, 9)]):
+            rows += make_visit(root, f"FAKE-{p}", v, z0, cz, rng)
+    pd.DataFrame(rows).to_csv(os.path.join(root, "manifest.csv"), index=False)
+    print("fake IDC written to", root)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
