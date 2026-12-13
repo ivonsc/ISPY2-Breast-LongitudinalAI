@@ -70,6 +70,25 @@ def test_fallback_threshold_is_strict():
     assert choose_slice(m, "max_area", voi=voi, min_voxels=50)[1] == "max_area"
 
 
+@pytest.mark.parametrize("rule", ["mask_midpoint", "max_area"])
+def test_ftv_ml_threshold(rule):
+    """FTV < min_ftv_ml -> voi_fallback even when above the technical min_voxels."""
+    from ispy2pcr.data.idc_dicom import MIN_FTV_ML
+    assert MIN_FTV_ML == 0.5       # fixed a priori on 2026-12-13; must not be tuned
+    voxel_ml = 0.6055 * 0.6055 * 2.0 / 1000.0          # I-SPY2 voxel, ~0.000733 ml
+    voi = _vol()
+    voi[2:11, :, :] = True         # VOI centre 6
+    m = _vol()
+    m[12:16, 0:5, 0:5] = True      # 100 voxels >= min_voxels, but 0.073 ml < 0.5 ml
+    assert choose_slice(m, rule, voi=voi, min_voxels=50, min_ftv_ml=MIN_FTV_ML,
+                        voxel_ml=voxel_ml) == (6, "voi_fallback")
+    # same mask with a larger voxel (0.01 ml -> 1.0 ml) keeps the normal rule
+    assert choose_slice(m, rule, voi=voi, min_voxels=50, min_ftv_ml=MIN_FTV_ML,
+                        voxel_ml=0.01)[1] == rule
+    # without voxel_ml only the technical minimum applies
+    assert choose_slice(m, rule, voi=voi, min_voxels=50)[1] == rule
+
+
 def test_small_mask_without_voi_fails():
     m = _vol()
     m[3, 3, 3] = True

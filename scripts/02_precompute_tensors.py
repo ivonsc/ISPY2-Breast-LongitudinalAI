@@ -10,8 +10,9 @@
 #   (0, 2, n_times-2) and are flagged `phase_source="default"`.
 # - **Centre slice** on the IDC VOLSER mask (never the CSV mask_start/mask_end, which live on the
 #   z-cropped BreastDCEDL grid): T0 = mask midpoint (CBMS rule), T1–T3 = slice of maximum tumour
-#   area. If the whole mask has < --min-voxels voxels: centre of the VOI box
-#   (`slice_rule="voi_fallback"`).
+#   area. If the whole mask has < --min-voxels voxels (technical minimum) or FTV < --min-ftv-ml
+#   (0.5 ml, fixed on 2026-12-13 after visual inspection of 1 patient, before any pCR result; not
+#   tuned afterwards): centre of the VOI box (`slice_rule="voi_fallback"`).
 # - The .npy is written only after the QC image, so a failed QC leaves no tensor behind.
 #
 # Usage:
@@ -34,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from ispy2pcr.data.idc_dicom import build_25d  # noqa: E402
+from ispy2pcr.data.idc_dicom import MIN_FTV_ML, build_25d  # noqa: E402
 
 PHASE_NAMES = ("pre", "early", "late")
 
@@ -81,7 +82,7 @@ def save_qc(path, x, mask_c, voi_c, k, title):
 
 
 def process(job):
-    pid, visit, dce, seg, out, phases, phase_source, k, min_voxels, qc, overwrite = job
+    pid, visit, dce, seg, out, phases, phase_source, k, min_voxels, min_ftv_ml, qc, overwrite = job
     npy = os.path.join(out, f"{pid}_{visit}.npy")
     row = dict(pid=pid, visit=visit, path=npy, phase_source=phase_source)
     if os.path.exists(npy) and not overwrite:
@@ -89,7 +90,8 @@ def process(job):
         return row
     try:
         x, mask_c, voi_c, info = build_25d(dce, seg, phases=phases, k=k,
-                                           slice_rule=slice_rule_for(visit), min_voxels=min_voxels)
+                                           slice_rule=slice_rule_for(visit), min_voxels=min_voxels,
+                                           min_ftv_ml=min_ftv_ml)
         row.update(info)
         if qc:
             ph = f"{info['phase_pre']},{info['phase_early']},{info['phase_late']}"
@@ -113,7 +115,10 @@ def main(argv=None):
                     help="BreastDCEDL metadata CSV (pid, pre, post_early, post_late)")
     ap.add_argument("--k", type=int, default=3)
     ap.add_argument("--min-voxels", type=int, default=50,
-                    help="below this total tumour volume (voxels) use the VOI-box centre")
+                    help="technical minimum: below this many tumour voxels use the VOI-box centre")
+    ap.add_argument("--min-ftv-ml", type=float, default=MIN_FTV_ML,
+                    help="below this FTV (ml) use the VOI-box centre; 0.5 ml fixed a priori "
+                         "(2026-12-13), do not tune on results")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--no-qc", action="store_true")
     ap.add_argument("--overwrite", action="store_true", help="recompute existing .npy")
@@ -134,7 +139,7 @@ def main(argv=None):
         source = "breastdcedl" if phases is not None else "default"
         jobs.append((pid, visit, series_folder(args.idc, types["dce"], "MR"),
                      series_folder(args.idc, types["mask"], "SEG"), args.out, phases, source,
-                     args.k, args.min_voxels, not args.no_qc, args.overwrite))
+                     args.k, args.min_voxels, args.min_ftv_ml, not args.no_qc, args.overwrite))
     n_def = len({j[0] for j in jobs if j[6] == "default"})
     print(f"{len(jobs)} patient-visits to process with {args.workers} workers "
           f"({n_def} patients not in metadata -> default phases 0,2,n_times-2)")

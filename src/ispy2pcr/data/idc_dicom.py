@@ -96,19 +96,26 @@ def default_phases(n_times):
     return (0, 2, n_times - 2)
 
 
-def choose_slice(mask, rule, voi=None, min_voxels=50):
+MIN_FTV_ML = 0.5   # fixed on 2026-12-13 after visual inspection of 1 patient, before any pCR result; not tuned
+
+
+def choose_slice(mask, rule, voi=None, min_voxels=50, min_ftv_ml=0.0, voxel_ml=None):
     """Pick the centre slice of the 2.5D input.
 
     rule='mask_midpoint': (z_start + z_end) // 2 of the tumour mask (CBMS rule, used for T0).
     rule='max_area':      slice with the largest tumour area (T1-T3).
-    If the whole mask has < min_voxels voxels, the centre of the VOI box is used instead
-    ((first + last VOI slice) // 2) and the rule becomes 'voi_fallback'.
+    The centre of the VOI box ((first + last VOI slice) // 2) is used instead, and the rule becomes
+    'voi_fallback', if the whole mask has < min_voxels voxels (technical minimum) or, when
+    voxel_ml is given, an FTV < min_ftv_ml millilitres (methodological threshold, MIN_FTV_ML).
     Returns (z, rule_used)."""
     if rule not in ("mask_midpoint", "max_area"):
         raise ValueError(f"unknown slice rule {rule!r}")
-    if int(mask.sum()) < min_voxels:
+    n = int(mask.sum())
+    too_small = n < min_voxels or (voxel_ml is not None and n * voxel_ml < min_ftv_ml)
+    if too_small:
         if voi is None or not voi.any():
-            raise ValueError(f"mask has {int(mask.sum())} < {min_voxels} voxels and no VOI to fall back on")
+            raise ValueError(f"mask has {n} voxels (min {min_voxels} voxels / {min_ftv_ml} ml) "
+                             "and no VOI to fall back on")
         zv = np.where(voi.any(axis=(1, 2)))[0]
         return int((zv.min() + zv.max()) // 2), "voi_fallback"
     area = mask.sum(axis=(1, 2))
@@ -118,7 +125,8 @@ def choose_slice(mask, rule, voi=None, min_voxels=50):
     return int((zs.min() + zs.max()) // 2), "mask_midpoint"
 
 
-def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoint", min_voxels=50):
+def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoint", min_voxels=50,
+              min_ftv_ml=MIN_FTV_ML):
     """Return (x, mask_c, voi_c, info): x is float32 (n_phases*k, H, W) ordered
     [z-1: p0,p1,p2, z: ..., z+1: ...] exactly as the CBMS dataset; mask_c / voi_c are the tumour
     mask and VOI box at the centre slice (voi_c None if not VOLSER); info has geometry, the slice
@@ -135,7 +143,11 @@ def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoin
     positions = [pos for pos, _ in ph[phases[0]]]
     iop = np.array(hdr.ImageOrientationPatient, dtype=float)
     mask, voi = read_seg(seg_folder, positions, normal_ref=iop, return_voi=True)
-    zc, rule_used = choose_slice(mask, slice_rule, voi=voi, min_voxels=min_voxels)
+    sp = [float(v) for v in hdr.PixelSpacing]
+    thick = float(getattr(hdr, "SpacingBetweenSlices", None) or hdr.SliceThickness)
+    voxel_ml = sp[0] * sp[1] * thick / 1000.0
+    zc, rule_used = choose_slice(mask, slice_rule, voi=voi, min_voxels=min_voxels,
+                                 min_ftv_ml=min_ftv_ml, voxel_ml=voxel_ml)
     half = k // 2
     nz = len(positions)
     zs = [max(0, min(zc + o, nz - 1)) for o in range(-half, half + 1)]
@@ -144,8 +156,6 @@ def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoin
         for p in phases:
             chans.append(pydicom.dcmread(ph[p][z][1]).pixel_array.astype(np.float32))
     x = np.stack(chans, 0)
-    sp = [float(v) for v in hdr.PixelSpacing]
-    thick = float(getattr(hdr, "SpacingBetweenSlices", None) or hdr.SliceThickness)
     zm = np.where(mask.any(axis=(1, 2)))[0]
     zv = np.where(voi.any(axis=(1, 2)))[0] if voi is not None else np.array([])
     area = int(mask[zc].sum())
