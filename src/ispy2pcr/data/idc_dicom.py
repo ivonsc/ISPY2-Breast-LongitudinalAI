@@ -3,8 +3,10 @@
 Observed structure (IDC, 'uni-lateral cropped'):
   - DCE: one MR series per visit, single-frame files, 8 temporal positions (0 = pre-contrast)
     x ~80 slices, 256x256.
-  - Mask: one multi-frame SEG (FRACTIONAL), one frame per slice, same 256x256 grid.
+  - Mask: one multi-frame SEG (FRACTIONAL), one frame per slice, same 256x256 grid. Its values are
+    VOLSER exclusion bit flags, not fractions: tumour (FTV) = value 0 (see `seg_encoding`).
 Only the files actually needed (n_phases x k slices) are read with pixels.
+Phases are per patient (BreastDCEDL pre/post_early/post_late), not raw 0,1,2: see 02_precompute_tensors.py.
 """
 import os
 
@@ -35,16 +37,41 @@ def index_dce(folder):
     return phases, first
 
 
-def read_seg(folder, positions, normal_ref=None):
+def seg_encoding(ds):
+    """'volser_bitmap' for the I-SPY2 VOLSER 'Analysis Mask', otherwise 'fractional'/'binary'.
+
+    The I-SPY2 Analysis Mask is stored as a FRACTIONAL SEG (MaximumFractionalValue=255) but its
+    values are NOT occupancy fractions: they are exclusion bit flags (ContentDescription
+    'Bit-map mask of SER tumor segmentation'). Observed values: {0,1,2,17,32,33,34,49}; bit 32 =
+    outside the rectangular VOI, bits 1/2/16 = other FTV exclusion criteria. A voxel belongs to the
+    tumour (FTV) iff no exclusion bit is set, i.e. value == 0.
+    """
+    desc = (str(getattr(ds, "ContentDescription", "")) + " " + str(getattr(ds, "SeriesDescription", ""))).lower()
+    if "bit-map" in desc or ("volser" in desc and "analysis mask" in desc):
+        return "volser_bitmap"
+    return "fractional" if getattr(ds, "SegmentationType", "BINARY") == "FRACTIONAL" else "binary"
+
+
+def read_seg(folder, positions, normal_ref=None, encoding="auto", return_voi=False):
     """Read the SEG mask and return a boolean array (n_slices, H, W) aligned to `positions`
-    (sorted slice positions of the DCE)."""
+    (sorted slice positions of the DCE). `encoding`: auto | volser_bitmap | fractional | binary.
+
+    With return_voi=True returns (tumour, voi): `voi` is the VOLSER rectangular VOI (voxels without
+    bit 32), or None when the SEG is not a VOLSER bitmap."""
     files = [os.path.join(folder, f) for f in os.listdir(folder)]
     ds = pydicom.dcmread(files[0])
     frames = ds.pixel_array
     if frames.ndim == 2:
         frames = frames[None]
-    maxval = float(getattr(ds, "MaximumFractionalValue", 1)) \
-        if getattr(ds, "SegmentationType", "BINARY") == "FRACTIONAL" else 1.0
+    if encoding == "auto":
+        encoding = seg_encoding(ds)
+    voi_frames = None
+    if encoding == "volser_bitmap":
+        fg_frames = frames == 0                      # no exclusion flag set -> tumour (FTV)
+        voi_frames = (frames & 32) == 0              # bit 32 = outside the VOI box
+    else:
+        maxval = float(getattr(ds, "MaximumFractionalValue", 1)) if encoding == "fractional" else 1.0
+        fg_frames = (frames.astype(float) / maxval) >= 0.5
     shared = ds.get("SharedFunctionalGroupsSequence", [None])[0]
     iop = None
     if shared is not None and "PlaneOrientationSequence" in shared:
@@ -54,28 +81,61 @@ def read_seg(folder, positions, normal_ref=None):
     normal = np.cross(iop[:3], iop[3:])
     positions = np.asarray(positions)
     mask = np.zeros((len(positions),) + frames.shape[1:], dtype=bool)
+    voi = None if voi_frames is None else np.zeros_like(mask)
     for i, fg in enumerate(ds.PerFrameFunctionalGroupsSequence):
         pos = float(np.dot(normal, np.array(fg.PlanePositionSequence[0].ImagePositionPatient, dtype=float)))
         z = int(np.argmin(np.abs(positions - pos)))
-        mask[z] |= (frames[i].astype(float) / maxval) >= 0.5
-    return mask
+        mask[z] |= fg_frames[i]
+        if voi is not None:
+            voi[z] |= voi_frames[i]
+    return (mask, voi) if return_voi else mask
 
 
-def build_25d(dce_folder, seg_folder, phases=(0, 1, 2), k=3):
-    """Return (x, info): x is float32 (n_phases*k, H, W) ordered [z-1: p0,p1,p2, z: ..., z+1: ...]
-    exactly as the CBMS dataset; info has geometry and mask statistics."""
+def default_phases(n_times):
+    """Phases for a patient without BreastDCEDL metadata: pre=0, early=2, late=n_times-2."""
+    return (0, 2, n_times - 2)
+
+
+def choose_slice(mask, rule, voi=None, min_voxels=50):
+    """Pick the centre slice of the 2.5D input.
+
+    rule='mask_midpoint': (z_start + z_end) // 2 of the tumour mask (CBMS rule, used for T0).
+    rule='max_area':      slice with the largest tumour area (T1-T3).
+    If the whole mask has < min_voxels voxels, the centre of the VOI box is used instead
+    ((first + last VOI slice) // 2) and the rule becomes 'voi_fallback'.
+    Returns (z, rule_used)."""
+    if rule not in ("mask_midpoint", "max_area"):
+        raise ValueError(f"unknown slice rule {rule!r}")
+    if int(mask.sum()) < min_voxels:
+        if voi is None or not voi.any():
+            raise ValueError(f"mask has {int(mask.sum())} < {min_voxels} voxels and no VOI to fall back on")
+        zv = np.where(voi.any(axis=(1, 2)))[0]
+        return int((zv.min() + zv.max()) // 2), "voi_fallback"
+    area = mask.sum(axis=(1, 2))
+    if rule == "max_area":
+        return int(np.argmax(area)), "max_area"
+    zs = np.where(area > 0)[0]
+    return int((zs.min() + zs.max()) // 2), "mask_midpoint"
+
+
+def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoint", min_voxels=50):
+    """Return (x, mask_c, voi_c, info): x is float32 (n_phases*k, H, W) ordered
+    [z-1: p0,p1,p2, z: ..., z+1: ...] exactly as the CBMS dataset; mask_c / voi_c are the tumour
+    mask and VOI box at the centre slice (voi_c None if not VOLSER); info has geometry, the slice
+    rule used, slice area, FTV and the phases used.
+    `phases`: (pre, early, late) TemporalPositionIdentifiers; None -> default_phases(n_times)."""
     ph, hdr = index_dce(dce_folder)
+    n_times = len(ph)
+    if phases is None:
+        phases = default_phases(n_times)
+    phases = tuple(int(p) for p in phases)
     missing = [p for p in phases if p not in ph]
     if missing:
         raise ValueError(f"missing phases {missing}; available {sorted(ph)}")
     positions = [pos for pos, _ in ph[phases[0]]]
     iop = np.array(hdr.ImageOrientationPatient, dtype=float)
-    mask = read_seg(seg_folder, positions, normal_ref=iop)
-    zs_mask = np.where(mask.any(axis=(1, 2)))[0]
-    if len(zs_mask) == 0:
-        raise ValueError("empty mask")
-    z_start, z_end = int(zs_mask.min()), int(zs_mask.max())
-    zc = (z_start + z_end) // 2                    # same rule as CBMS
+    mask, voi = read_seg(seg_folder, positions, normal_ref=iop, return_voi=True)
+    zc, rule_used = choose_slice(mask, slice_rule, voi=voi, min_voxels=min_voxels)
     half = k // 2
     nz = len(positions)
     zs = [max(0, min(zc + o, nz - 1)) for o in range(-half, half + 1)]
@@ -86,8 +146,15 @@ def build_25d(dce_folder, seg_folder, phases=(0, 1, 2), k=3):
     x = np.stack(chans, 0)
     sp = [float(v) for v in hdr.PixelSpacing]
     thick = float(getattr(hdr, "SpacingBetweenSlices", None) or hdr.SliceThickness)
-    info = dict(n_slices=nz, n_phases_available=len(ph), z_start=z_start, z_end=z_end, z_center=zc,
-                mask_voxels=int(mask.sum()),
-                mask_volume_ml=float(mask.sum() * sp[0] * sp[1] * thick / 1000.0),
+    zm = np.where(mask.any(axis=(1, 2)))[0]
+    zv = np.where(voi.any(axis=(1, 2)))[0] if voi is not None else np.array([])
+    area = int(mask[zc].sum())
+    info = dict(n_slices=nz, n_times=n_times,
+                phase_pre=phases[0], phase_early=phases[1], phase_late=phases[2],
+                slice_rule=rule_used, z_center=zc,
+                z_start=int(zm.min()) if len(zm) else -1, z_end=int(zm.max()) if len(zm) else -1,
+                voi_z_start=int(zv.min()) if len(zv) else -1, voi_z_end=int(zv.max()) if len(zv) else -1,
+                slice_area_px=area, slice_area_mm2=area * sp[0] * sp[1],
+                ftv_voxels=int(mask.sum()), ftv_ml=float(mask.sum() * sp[0] * sp[1] * thick / 1000.0),
                 pixel_spacing=sp[0], slice_thickness=thick)
-    return x, mask[zc], info
+    return x, mask[zc], (voi[zc] if voi is not None else None), info

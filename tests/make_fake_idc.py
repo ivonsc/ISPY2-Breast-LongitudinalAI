@@ -1,5 +1,10 @@
 """Create a tiny fake IDC download (same structure as the real I-SPY2 'uni-lateral cropped' series)
-to test step 02 without real data. A bright sphere = tumour; the SEG marks it.
+to test step 02 without real data. Tumour = bright sphere + a thin tail going up in z (so the mask
+midpoint, centre_z + 2, differs from the max-area slice, centre_z); the SEG marks it
+(FAKE-0 with the real VOLSER bit-flag encoding, FAKE-1 as a true fractional SEG).
+FAKE-0 T3 has only a tiny tumour (< 50 voxels) at centre_z + 4, to trigger the VOI fallback
+(VOI box centred on centre_z). Also writes fake_meta.csv (BreastDCEDL-like): FAKE-0 with phases
+0,2,5; FAKE-1 absent (-> default phases 0,2,n_times-2 = 0,2,6).
 
     python tests/make_fake_idc.py /tmp/fake_idc
 """
@@ -13,7 +18,19 @@ from pydicom.sequence import Sequence
 from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, SegmentationStorage, generate_uid
 
 IOP = [-1, 0, 0, 0, -1, 0]
-N_T, N_Z, H = 8, 20, 64
+N_T, N_Z, H = 8, 24, 64
+VOI_HALF_Z = 9
+FAKE_META = {"FAKE-0": (0, 2, 5)}
+
+
+def fake_tumour(centre_z, tiny=False):
+    """Boolean (N_Z, H, W) tumour: sphere (|z-c| <= 4) + 2x2 tail up to c+8; or a tiny 2x2x2 blob."""
+    zz, yy, xx = np.mgrid[:N_Z, :H, :H]
+    if tiny:
+        return (zz >= centre_z + 4) & (zz <= centre_z + 5) & (yy >= 32) & (yy <= 33) & (xx >= 30) & (xx <= 31)
+    sphere = ((zz - centre_z) ** 2 * 4 + (yy - 32) ** 2 + (xx - 30) ** 2) < 100
+    tail = (zz > centre_z) & (zz <= centre_z + 8) & (yy >= 32) & (yy <= 33) & (xx >= 30) & (xx <= 31)
+    return sphere | tail
 
 
 def _base(sop_class):
@@ -31,14 +48,14 @@ def _base(sop_class):
     return ds
 
 
-def make_visit(root, pid, visit, z0, centre_z, rng):
+def make_visit(root, pid, visit, z0, centre_z, rng, encoding="volser_bitmap", tiny=False):
     study, s_dce, s_seg = generate_uid(), generate_uid(), generate_uid()
     dce_dir = os.path.join(root, pid, study, f"MR_{s_dce}")
     seg_dir = os.path.join(root, pid, study, f"SEG_{s_seg}")
     os.makedirs(dce_dir)
     os.makedirs(seg_dir)
     zz, yy, xx = np.mgrid[:N_Z, :H, :H]
-    tumour = ((zz - centre_z) ** 2 * 4 + (yy - 32) ** 2 + (xx - 30) ** 2) < 100
+    tumour = fake_tumour(centre_z, tiny)
     # z positions: with IOP [-1,0,0,0,-1,0] the normal is +z, so position = z coordinate
     zpos = [z0 + 2.0 * i for i in range(N_Z)]
     order = rng.permutation(N_T * N_Z)          # files in random order, like a real download
@@ -74,7 +91,14 @@ def make_visit(root, pid, visit, z0, centre_z, rng):
         fg.PlanePositionSequence = Sequence([pp])
         frames.append(fg)
     seg.PerFrameFunctionalGroupsSequence = Sequence(frames)
-    seg.PixelData = (tumour[::-1].astype(np.uint8) * 255).tobytes()
+    if encoding == "volser_bitmap":
+        # like the real I-SPY2 Analysis Mask: exclusion bit flags, tumour = 0, 32 = outside VOI
+        seg.ContentDescription = "Bit-map mask of SER tumor segmentation"
+        voi = (np.abs(zz - centre_z) <= VOI_HALF_Z) & (np.abs(yy - 32) <= 14) & (np.abs(xx - 30) <= 14)
+        flags = np.where(voi, 0, 32 | 16 | 1) + np.where(voi & ~tumour, 1, 0)
+        seg.PixelData = flags[::-1].astype(np.uint8).tobytes()
+    else:
+        seg.PixelData = (tumour[::-1].astype(np.uint8) * 255).tobytes()
     seg.save_as(os.path.join(seg_dir, "seg.dcm"), enforce_file_format=True)
     return [dict(PatientID=pid, visit=visit, series_type=t, collection_id="fake", StudyInstanceUID=study,
                  SeriesInstanceUID=s, SeriesDescription="", instanceCount=0, series_size_MB=0)
@@ -86,8 +110,13 @@ def main(root):
     rows = []
     for p in range(2):
         for v, (z0, cz) in zip(["T0", "T1", "T2", "T3"], [(-70, 8), (-90, 10), (-100, 11), (-75, 9)]):
-            rows += make_visit(root, f"FAKE-{p}", v, z0, cz, rng)
+            # FAKE-0: real I-SPY2 VOLSER bitmap encoding; FAKE-1: true fractional occupancy
+            enc = "volser_bitmap" if p == 0 else "fractional"
+            rows += make_visit(root, f"FAKE-{p}", v, z0, cz, rng, encoding=enc,
+                               tiny=(p == 0 and v == "T3"))
     pd.DataFrame(rows).to_csv(os.path.join(root, "manifest.csv"), index=False)
+    pd.DataFrame([dict(pid=k, pre=a, post_early=b, post_late=c) for k, (a, b, c) in FAKE_META.items()]
+                 ).to_csv(os.path.join(root, "fake_meta.csv"), index=False)
     print("fake IDC written to", root)
 
 
