@@ -141,6 +141,11 @@ def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoin
     if missing:
         raise ValueError(f"missing phases {missing}; available {sorted(ph)}")
     positions = [pos for pos, _ in ph[phases[0]]]
+    for p in phases[1:]:        # channels are indexed by slice number: every phase needs the same grid
+        pp = [pos for pos, _ in ph[p]]
+        if len(pp) != len(positions) or not np.allclose(pp, positions, atol=1e-3):
+            raise ValueError(f"phase {p} has {len(pp)} slices / other positions than phase "
+                             f"{phases[0]} ({len(positions)} slices)")
     iop = np.array(hdr.ImageOrientationPatient, dtype=float)
     mask, voi = read_seg(seg_folder, positions, normal_ref=iop, return_voi=True)
     sp = [float(v) for v in hdr.PixelSpacing]

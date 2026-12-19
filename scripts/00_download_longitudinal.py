@@ -19,28 +19,12 @@ Re-running skips series already downloaded.
 """
 import argparse
 import os
+import sys
 
 import pandas as pd
-from idc_index import IDCClient
 
-SERIES = {
-    "ISPY2: VOLSER: uni-lateral cropped: original DCE": "dce",
-    "ISPY2: VOLSER: uni-lateral cropped: Analysis Mask": "mask",
-}
-
-
-def build_manifest(client, visits, pids=None):
-    df = client.index
-    s = df[df["collection_id"].isin(["ispy2", "acrin_6698"])
-           & df["SeriesDescription"].isin(SERIES.keys())].copy()
-    s["visit"] = s["StudyDescription"].str.extract(r"(T[0-3])$")[0]
-    s["series_type"] = s["SeriesDescription"].map(SERIES)
-    s = s[s["visit"].isin(visits)]
-    if pids is not None:
-        s = s[s["PatientID"].isin(pids)]
-    cols = ["PatientID", "visit", "series_type", "collection_id", "StudyInstanceUID",
-            "SeriesInstanceUID", "SeriesDescription", "instanceCount", "series_size_MB"]
-    return s[cols].sort_values(["PatientID", "visit", "series_type"]).reset_index(drop=True)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from ispy2pcr.data.idc_download import build_manifest, download, downloaded_mask, get_client  # noqa: E402
 
 
 def main():
@@ -53,7 +37,7 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    client = IDCClient()
+    client = get_client()
     pids = pd.read_csv(args.patients)["pid"].tolist() if args.patients else None
     m = build_manifest(client, args.visits, pids)
     if args.limit:
@@ -69,20 +53,9 @@ def main():
     if args.dry_run:
         return
 
-    # Layout: <out>/<PatientID>/<StudyInstanceUID>/<Modality>_<SeriesInstanceUID>/*.dcm
-    # (IDC default hierarchy); the manifest maps each series to patient, visit and type.
-    client.download_from_selection(
-        seriesInstanceUID=m["SeriesInstanceUID"].tolist(),
-        downloadDir=args.out,
-        dirTemplate="%PatientID/%StudyInstanceUID/%Modality_%SeriesInstanceUID",
-    )
+    download(client, m, args.out)
     # Verify: every series in the manifest must have a non-empty folder on disk.
-    m["downloaded"] = [
-        any(os.scandir(p)) if os.path.isdir(p) else False
-        for p in (os.path.join(args.out, r.PatientID, r.StudyInstanceUID,
-                               f"{'SEG' if r.series_type == 'mask' else 'MR'}_{r.SeriesInstanceUID}")
-                  for r in m.itertuples())
-    ]
+    m["downloaded"] = downloaded_mask(m, args.out)
     m.to_csv(os.path.join(args.out, "manifest.csv"), index=False)
     missing = (~m["downloaded"]).sum()
     if missing:

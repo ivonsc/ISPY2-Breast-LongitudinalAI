@@ -4,13 +4,15 @@ midpoint, centre_z + 2, differs from the max-area slice, centre_z); the SEG mark
 (FAKE-0 with the real VOLSER bit-flag encoding, FAKE-1 as a true fractional SEG).
 FAKE-0 T3 has only a tiny tumour (< 50 voxels) at centre_z + 4, to trigger the VOI fallback
 (VOI box centred on centre_z). Also writes fake_meta.csv (BreastDCEDL-like): FAKE-0 with phases
-0,2,5; FAKE-1 absent (-> default phases 0,2,n_times-2 = 0,2,6).
+0,2,5; FAKE-1 absent (-> default phases 0,2,n_times-2 = 0,2,6); and crop/, the BreastDCEDL-like T0
+crop of FAKE-0 (same images as its IDC T0, cut in z).
 
     python tests/make_fake_idc.py /tmp/fake_idc
 """
 import os
 import sys
 
+import nibabel as nib
 import numpy as np
 import pandas as pd
 from pydicom.dataset import Dataset, FileMetaDataset
@@ -21,6 +23,7 @@ IOP = [-1, 0, 0, 0, -1, 0]
 N_T, N_Z, H = 8, 24, 64
 VOI_HALF_Z = 9
 FAKE_META = {"FAKE-0": (0, 2, 5)}
+CROP_Z0 = 3         # first IDC slice of the fake crop
 
 
 def fake_tumour(centre_z, tiny=False):
@@ -31,6 +34,31 @@ def fake_tumour(centre_z, tiny=False):
     sphere = ((zz - centre_z) ** 2 * 4 + (yy - 32) ** 2 + (xx - 30) ** 2) < 100
     tail = (zz > centre_z) & (zz <= centre_z + 8) & (yy >= 32) & (yy <= 33) & (xx >= 30) & (xx <= 31)
     return sphere | tail
+
+
+def fake_image(tumour, t):
+    """Volume (N_Z, H, W) at time t; the x gradient gives the pre-contrast phase some contrast."""
+    xx = np.mgrid[:N_Z, :H, :H][2]
+    return (100 + 1000 * tumour * (t > 0) * (1 + 0.1 * t) + 10 * t + xx // 4).astype(np.uint16)
+
+
+def make_crop(root, pid, phases, centre_z):
+    """BreastDCEDL-like crop (Zenodo folder names) of one T0; returns its metadata row."""
+    tumour = fake_tumour(centre_z)
+    cut = slice(CROP_Z0, centre_z + 11)
+    for d in ("crop_min_dce", "crop_min_mask"):
+        os.makedirs(os.path.join(root, "crop", d), exist_ok=True)
+
+    def save(a, d, name):
+        nib.save(nib.Nifti1Image(a[cut].astype(np.float64), np.eye(4)),
+                 os.path.join(root, "crop", d, f"{pid}_spy2_vis1_{name}.nii.gz"))
+    for t in phases:
+        save(fake_image(tumour, t), "crop_min_dce", f"dce_aqc_{t}")
+    save(tumour, "crop_min_mask", "mask")
+    z = np.where(tumour[cut].any(axis=(1, 2)))[0]
+    return dict(pid=pid, pre=phases[0], post_early=phases[1], post_late=phases[2], n_times=N_T,
+                slice_thick=2.0, xy_spacing=0.6055, mask_start=z.min(), mask_end=z.max(),
+                tum_vol=tumour.sum() * 0.6055 ** 2 * 2.0, dataset="spy2", test=0)
 
 
 def _base(sop_class):
@@ -56,6 +84,7 @@ def make_visit(root, pid, visit, z0, centre_z, rng, encoding="volser_bitmap", ti
     os.makedirs(seg_dir)
     zz, yy, xx = np.mgrid[:N_Z, :H, :H]
     tumour = fake_tumour(centre_z, tiny)
+    imgs = [fake_image(tumour, t) for t in range(N_T)]
     # z positions: with IOP [-1,0,0,0,-1,0] the normal is +z, so position = z coordinate
     zpos = [z0 + 2.0 * i for i in range(N_Z)]
     order = rng.permutation(N_T * N_Z)          # files in random order, like a real download
@@ -70,8 +99,7 @@ def make_visit(root, pid, visit, z0, centre_z, rng, encoding="volser_bitmap", ti
         ds.TemporalPositionIdentifier = t
         ds.NumberOfTemporalPositions = N_T - 1
         ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 16, 15
-        img = (100 + 1000 * tumour[z] * (t > 0) * (1 + 0.1 * t) + 10 * t).astype(np.uint16)
-        ds.PixelData = img.tobytes()
+        ds.PixelData = imgs[t][z].tobytes()
         ds.save_as(os.path.join(dce_dir, f"{n:04d}.dcm"), enforce_file_format=True)
     seg = _base(SegmentationStorage)
     seg.Modality = "SEG"
@@ -101,8 +129,8 @@ def make_visit(root, pid, visit, z0, centre_z, rng, encoding="volser_bitmap", ti
         seg.PixelData = (tumour[::-1].astype(np.uint8) * 255).tobytes()
     seg.save_as(os.path.join(seg_dir, "seg.dcm"), enforce_file_format=True)
     return [dict(PatientID=pid, visit=visit, series_type=t, collection_id="fake", StudyInstanceUID=study,
-                 SeriesInstanceUID=s, SeriesDescription="", instanceCount=0, series_size_MB=0)
-            for t, s in [("dce", s_dce), ("mask", s_seg)]]
+                 SeriesInstanceUID=s, SeriesDescription="", instanceCount=n, series_size_MB=0.1)
+            for t, s, n in [("dce", s_dce, N_T * N_Z), ("mask", s_seg, 1)]]
 
 
 def main(root):
@@ -115,7 +143,7 @@ def main(root):
             rows += make_visit(root, f"FAKE-{p}", v, z0, cz, rng, encoding=enc,
                                tiny=(p == 0 and v == "T3"))
     pd.DataFrame(rows).to_csv(os.path.join(root, "manifest.csv"), index=False)
-    pd.DataFrame([dict(pid=k, pre=a, post_early=b, post_late=c) for k, (a, b, c) in FAKE_META.items()]
+    pd.DataFrame([make_crop(root, pid, ph, centre_z=8) for pid, ph in FAKE_META.items()]   # 8 = T0 centre
                  ).to_csv(os.path.join(root, "fake_meta.csv"), index=False)
     print("fake IDC written to", root)
 

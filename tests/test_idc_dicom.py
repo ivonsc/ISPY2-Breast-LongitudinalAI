@@ -164,3 +164,21 @@ def test_script_index(fake, tmp_path):
     for (pid, visit) in idx.index:
         assert os.path.exists(os.path.join(out, f"{pid}_{visit}.npy"))
         assert os.path.exists(os.path.join(out, "qc", f"{pid}_{visit}.png"))
+
+
+def test_phase_grid_mismatch_fails(fake):
+    """A phase with a missing slice must fail, not silently mix z positions between channels."""
+    import shutil
+    import tempfile
+    m = pd.read_csv(os.path.join(fake, "manifest.csv"))
+    g = m[(m.PatientID == "FAKE-0") & (m.visit == "T0")].set_index("series_type")
+    root = os.path.join(fake, "FAKE-0", g.loc["dce"].StudyInstanceUID)
+    dce = os.path.join(root, f"MR_{g.loc['dce'].SeriesInstanceUID}")
+    seg = os.path.join(root, f"SEG_{g.loc['mask'].SeriesInstanceUID}")
+    tmp = tempfile.mkdtemp()
+    shutil.copytree(dce, os.path.join(tmp, "dce"))
+    ph, _ = index_dce(os.path.join(tmp, "dce"))
+    os.remove(ph[2][5][1])                          # drop one slice of phase 2 (early)
+    with pytest.raises(ValueError, match="slices"):
+        build_25d(os.path.join(tmp, "dce"), seg, phases=(0, 2, 5))
+    shutil.rmtree(tmp)

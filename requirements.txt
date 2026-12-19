@@ -11,3 +11,4 @@ matplotlib>=3.7
 tqdm>=4.65
 jupyter>=1.0
 pydicom>=2.4
+idc-index>=0.13

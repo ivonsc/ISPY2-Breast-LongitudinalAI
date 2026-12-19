@@ -45,6 +45,8 @@ results/            outputs (not tracked by git)
 | 0 | `scripts/00_download.md` (instructions) | raw data in `$DATA_ROOT` |
 | 1 | `scripts/01_build_cohort.py` | `results/cohort/cohort.csv` (patients, splits, visits available) |
 | 2 | `scripts/02_precompute_tensors.py` | 2.5D 9-channel tensors `.npy` per patient and visit |
+| 0c | `scripts/00c_stream_idc.py` | T1–T3 tensors from IDC, streamed in batches (run after 2c) |
+| 2c | `scripts/02c_tensors_breastdcedl.py` | T0 tensors of all I-SPY2 patients from the BreastDCEDL crop (CBMS input) |
 | 3 | `scripts/03_extract_embeddings.py` | CNN embeddings per visit (frozen CBMS CNN) |
 | 4 | `scripts/04_train_teacher.py` | teacher predictions (upper bound) |
 | 5 | `scripts/05_train_student.py` | student CNN + predictions (T0 only) |
