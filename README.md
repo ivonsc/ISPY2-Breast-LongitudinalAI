@@ -48,7 +48,7 @@ results/            outputs (not tracked by git)
 | 0c | `scripts/00c_stream_idc.py` | T1–T3 tensors from IDC, streamed in batches (run after 2c) |
 | 2c | `scripts/02c_tensors_breastdcedl.py` | T0 tensors of all I-SPY2 patients from the BreastDCEDL crop (CBMS input) |
 | 3 | `scripts/03_extract_embeddings.py` | CNN embeddings per visit (frozen CBMS CNN) |
-| 4 | `scripts/04_train_teacher.py` | teacher predictions (upper bound) |
+| 4 | `scripts/04_train_teacher.py` | teacher (clinical + T0 embedding + FTV T0–T3): out-of-fold train, val and test probabilities |
 | 5 | `scripts/05_train_student.py` | student CNN + predictions (T0 only) |
 | 6 | `scripts/06_evaluate.py` | metrics tables, DeLong, calibration, subtype, CSVs for figures |
 | 7 | `scripts/07_external_ispy1.py` | external validation on I-SPY1 |

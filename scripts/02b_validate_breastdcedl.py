@@ -10,6 +10,10 @@
 # cut in z) is estimated from the **masks only** (IDC VOLSER tumour vs BreastDCEDL mask, best Dice),
 # never from the images, so the correlations are not optimised.
 #
+# BreastDCEDL cuts a 256x256 window around the tumour when the IDC image is larger (312, 320, 384, 448 px)
+# and upsamples the 128-px ones. So the IDC tensor is first resampled to the (true) spacing of the crop, if
+# it differs, and then cut to the crop window, located by the largest overlap of the two masks.
+#
 # Usage:
 #     python scripts/02b_validate_breastdcedl.py --pids ACRIN-6698-102212 --idc ~/idc_test \
 #         --tensors ~/tensors_test --crop $CBMS_DIR/BreastDCEDL_ISPY2_min_crop \
@@ -24,10 +28,13 @@ import sys
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import zoom
+from scipy.signal import correlate
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from ispy2pcr.data.breastdcedl import build_25d_crop, index_crop, load_crop_mask  # noqa: E402
 from ispy2pcr.data.idc_dicom import index_dce, read_seg  # noqa: E402
+from ispy2pcr.data.spacing import true_spacing  # noqa: E402
 
 PHASES = ("pre", "early", "late")
 # the 8 in-plane symmetries of a square grid, as functions on (..., H, W)
@@ -43,9 +50,42 @@ INPLANE = {
 }
 
 
-def dice(a, b):
-    s = a.sum() + b.sum()
+def dice(a, b, b_total=None):
+    """Dice of two masks; b_total = size of b before it was cut to the window of a."""
+    s = a.sum() + (b.sum() if b_total is None else b_total)
     return 2.0 * (a & b).sum() / s if s else np.nan
+
+
+def resample(a, scale, order):
+    """In-plane resampling of (n, H, W) by `scale` = old / new spacing (pixel edges aligned)."""
+    n = [round(v * scale) for v in a.shape[1:]]
+    if n == list(a.shape[1:]):
+        return a
+    return zoom(a, (1, n[0] / a.shape[1], n[1] / a.shape[2]), order=order, mode="nearest", grid_mode=True)
+
+
+def window_offset(crop_mip, idc_mip):
+    """(row, col) of the crop window in the IDC image: the position with the largest overlap of the two mask
+    projections, among those inside the image; (0, 0) if same size."""
+    if crop_mip.shape == idc_mip.shape or not idc_mip.any():
+        return 0, 0
+    (h, w), (n, m) = crop_mip.shape, idc_mip.shape
+    ov = np.rint(correlate(idc_mip.astype(float), crop_mip.astype(float), mode="full", method="fft"))
+    rows = range(min(0, n - h), max(0, n - h) + 1)          # entry (i, j) of `ov` = offset (i - h + 1, j - w + 1)
+    cols = range(min(0, m - w), max(0, m - w) + 1)
+    sub = ov[rows[0] + h - 1:rows[-1] + h, cols[0] + w - 1:cols[-1] + w]
+    i, j = np.unravel_index(sub.argmax(), sub.shape)
+    return rows[int(i)], cols[int(j)]
+
+
+def cut(a, off, shape):
+    """Window of (n, H, W) at `off`, zero-padded where it leaves the image."""
+    out = np.zeros((len(a), *shape), a.dtype)
+    (r0, c0), (h, w) = off, shape
+    r1, r2, c1, c2 = max(0, r0), min(a.shape[1], r0 + h), max(0, c0), min(a.shape[2], c0 + w)
+    if r1 < r2 and c1 < c2:
+        out[:, r1 - r0:r2 - r0, c1 - c0:c2 - c0] = a[:, r1:r2, c1:c2]
+    return out
 
 
 def idc_t0_mask(idc_root, pid):
@@ -59,10 +99,17 @@ def idc_t0_mask(idc_root, pid):
 
 
 def register_masks(crop_mask, idc_mask):
-    """Best (inplane, z_flip, z_offset) mapping crop slice k -> IDC slice z = off + (+/-)k, by Dice."""
-    mip_idc = idc_mask.any(0)
-    name = max(INPLANE, key=lambda n: dice(INPLANE[n](crop_mask.any(0)), mip_idc))
+    """Best (inplane, z_flip, z_offset, Dice, window offset) mapping the crop to the IDC grid: crop slice k ->
+    IDC slice z = off + (+/-)k, crop pixel (r, c) -> IDC pixel (r, c) + window offset."""
+    mip_idc, total = idc_mask.any(0), idc_mask.sum()
+
+    def mip_dice(n):
+        c = INPLANE[n](crop_mask.any(0))
+        return dice(c, cut(mip_idc[None], window_offset(c, mip_idc), c.shape)[0], mip_idc.sum())
+    name = max(INPLANE, key=mip_dice)
     cm = INPLANE[name](crop_mask)
+    win = window_offset(cm.any(0), mip_idc)
+    idc_mask = cut(idc_mask, win, cm.shape[1:])
     nc, ni = cm.shape[0], idc_mask.shape[0]
     best = (-1.0, None, None)
     for flip in (False, True):
@@ -73,10 +120,10 @@ def register_masks(crop_mask, idc_mask):
             if lo >= hi:
                 continue
             a[lo:hi] = c[lo - off:hi - off]
-            d = dice(a, idc_mask)
+            d = dice(a, idc_mask, total)
             if d > best[0]:
                 best = (d, flip, off)
-    return name, best[1], best[2], best[0]
+    return name, best[1], best[2], best[0], win
 
 
 def compare(pid, idc_root, tensors, idx, entry, meta, k=3):
@@ -84,15 +131,27 @@ def compare(pid, idc_root, tensors, idx, entry, meta, k=3):
     function as step 02c, so this also validates the T0 tensors used in the study."""
     cbms, _, _, info = build_25d_crop(entry, meta, k)
     crop_mask = load_crop_mask(entry)
-    inplane, zflip, zoff, d = register_masks(crop_mask, idc_t0_mask(idc_root, pid))
+    r = idx.loc[(pid, "T0")]
+    if r.get("source", "idc") != "idc":
+        raise ValueError(f"the T0 tensor of {pid} in {tensors} comes from {r.source}, not from IDC")
+    crop_sp = true_spacing(pid, meta["xy_spacing"])
+    scale = float(r.pixel_spacing) / crop_sp
+    idc_mask = resample(idc_t0_mask(idc_root, pid).astype(np.uint8), scale, order=0) > 0
+    inplane, zflip, zoff, d, win = register_masks(crop_mask, idc_mask)
     pm, nz = info["z_center"], info["n_slices"]
     cbms = INPLANE[inplane](cbms)
     if zflip:   # crop z runs opposite to IDC z: z-1/z+1 swap
         cbms = np.concatenate([cbms[(k - 1 - i) * 3:(k - i) * 3] for i in range(k)])
     x = np.load(os.path.join(tensors, f"{pid}_T0.npy"))
-    r = idx.loc[(pid, "T0")]
-    geo = dict(pid=pid, crop_files=";".join(os.path.basename(p) for _, p in sorted(entry["dce"].items())),
-               crop_shape=str(crop_mask.shape), inplane=inplane, z_flip=zflip, z_offset=zoff, mask_dice=d,
+    idc_shape = x.shape[1:]
+    order = 0 if scale > 1 and abs(scale - round(scale)) < 1e-3 else 1     # BreastDCEDL replicates pixels (x2)
+    x = cut(resample(x, scale, order), win, cbms.shape[1:])
+    files = ";".join(os.path.basename(p) for _, p in sorted(entry["dce"].items()))
+    geo = dict(pid=pid, crop_files=files,
+               crop_shape=str(crop_mask.shape), idc_shape=str(idc_shape), crop_spacing=crop_sp,
+               metadata_spacing=float(meta["xy_spacing"]),
+               idc_spacing=float(r.pixel_spacing), window_row=win[0], window_col=win[1],
+               inplane=inplane, z_flip=zflip, z_offset=zoff, mask_dice=d,
                cbms_center_crop=pm, cbms_center_in_idc=zoff + (nz - 1 - pm if zflip else pm),
                idc_center=int(r.z_center), idc_slice_rule=r.slice_rule,
                idc_phases=f"{int(r.phase_pre)},{int(r.phase_early)},{int(r.phase_late)}")
