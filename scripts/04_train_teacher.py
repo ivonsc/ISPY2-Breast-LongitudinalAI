@@ -21,7 +21,8 @@
 #
 # Usage:
 #     python scripts/04_train_teacher.py --cohort results/cohort/default/cohort.csv \
-#         --embeddings results/03_embeddings/full/embeddings_T0.csv --tensors $DATA_ROOT/tensors --run-name main
+#         --tensors $DATA_ROOT/tensors --run-name main      # --embeddings: default EMBEDDINGS (rdlab run emb_T0)
+# On rdlab: slurm/04_train_teacher.sbatch.
 # Outputs (results/04_train_teacher/<run_name>/):
 #     targets_train.csv pid, fold, p_teacher: the ONLY file step 05 may read (train, out-of-fold). Val and test
 #                       teacher probabilities use the T1–T3 of those patients: never for training, early
@@ -66,6 +67,7 @@ FTV = ["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_ratio" for v in LATE
 MISSING = [f"missing_{v}" for v in LATER]
 MIN_SD = 0.05       # warning only
 C_GRID = [float(c) for c in np.logspace(-4, 2, 13)]
+EMBEDDINGS = "results/03_embeddings/emb_T0/embeddings_T0.csv"      # step 03 on rdlab, --visits T0, 982 patients
 
 
 # %%
@@ -184,7 +186,7 @@ def md5(path):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
-    ap.add_argument("--embeddings", required=True, help="embeddings_T0.csv of step 03")
+    ap.add_argument("--embeddings", default=EMBEDDINGS, help="embeddings_T0.csv of step 03 (default %(default)s)")
     ap.add_argument("--tensors", required=True, help="folder with tensors_index.csv and idc_manifest.csv (00c)")
     ap.add_argument("--pca-components", type=int, default=10,
                     help="fixed a priori (~74%% of the embedding variance, no label used)")

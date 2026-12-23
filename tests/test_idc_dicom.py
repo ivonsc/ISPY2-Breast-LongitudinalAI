@@ -11,7 +11,7 @@ import pytest
 HERE = os.path.dirname(__file__)
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, HERE)
-from ispy2pcr.data.idc_dicom import build_25d, choose_slice, index_dce, read_seg, seg_encoding  # noqa: E402
+from ispy2pcr.data.idc_dicom import build_25d, choose_slice, clamp_phases, index_dce, read_seg, seg_encoding  # noqa: E402
 import make_fake_idc  # noqa: E402
 
 CENTRES = {"T0": 8, "T1": 10, "T2": 11, "T3": 9}   # centre_z per visit in make_fake_idc
@@ -182,3 +182,35 @@ def test_phase_grid_mismatch_fails(fake):
     with pytest.raises(ValueError, match="slices"):
         build_25d(os.path.join(tmp, "dce"), seg, phases=(0, 2, 5))
     shutil.rmtree(tmp)
+
+
+# ---------------------------------------------------------------- phases absent in a later visit
+def test_clamp_phases():
+    assert clamp_phases((0, 2, 6), range(6)) == ((0, 2, 5), True)
+    assert clamp_phases((0, 2, 5), range(8)) == ((0, 2, 5), False)
+    assert clamp_phases((0, 3, 6), [0, 2, 4, 6]) == ((0, 2, 6), True)       # tie -> earlier
+    with pytest.raises(ValueError, match="repeats"):
+        clamp_phases((0, 1, 2), [0, 1])
+
+
+def test_build_25d_clamp_missing(fake):
+    dce, seg = _folders(fake, "FAKE-0", "T1")
+    with pytest.raises(ValueError, match="missing phases"):
+        build_25d(dce, seg, phases=(0, 2, 9), slice_rule="max_area")
+    x, _, _, info = build_25d(dce, seg, phases=(0, 2, 9), slice_rule="max_area", clamp_missing=True)
+    assert (info["phase_late"], info["phases_requested"], info["phases_clamped"]) == (7, "0,2,9", True)
+    assert [x[c, 0, 0] for c in range(3)] == [100, 120, 170]       # background = 100 + 10 * t
+    _, _, _, info = build_25d(dce, seg, phases=(0, 2, 5), clamp_missing=True)
+    assert info["phases_clamped"] is False
+
+
+def test_process_marks_clamped_visits(fake, tmp_path):
+    from ispy2pcr.data.precompute import process
+    out = str(tmp_path)
+    rows = {}
+    for visit in ("T0", "T1"):
+        dce, seg = _folders(fake, "FAKE-0", visit)
+        rows[visit] = process(("FAKE-0", visit, dce, seg, out, (0, 2, 9), "breastdcedl", 3, 50, 0.5, False, True))
+    assert rows["T1"]["status"] == "ok" and rows["T1"]["phase_source"] == "clamped"
+    assert rows["T1"]["phase_late"] == 7
+    assert rows["T0"]["status"].startswith("error: ValueError: missing phases")     # T0 is never clamped

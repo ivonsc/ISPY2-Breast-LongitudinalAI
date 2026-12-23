@@ -23,7 +23,8 @@
 # (k, min_voxels, min_ftv_ml, meta) are stored in <out>/stream_config.json and a resume with different
 # values is refused, so all tensors in <out> are built with the same settings.
 #
-# Run on the rdlab LOGIN node (internet needed) inside tmux, normally through 00_download_all.sh:
+# Run on the rdlab LOGIN node (internet needed) inside tmux, normally through 00_download_all.sh.
+# Retrying failed patients (--retry-failed): slurm/00c_retry_failed.sbatch on node101 (MemoryError on login).
 #     python scripts/00c_stream_idc.py --out $DATA_ROOT/tensors --dicom-dir $DATA_ROOT/idc_tmp \
 #         --meta $DATA_ROOT/breastdcedl/metadata/BreastDCEDL_metadata_min_crop.csv \
 #         --crop $DATA_ROOT/zenodo --run-name full

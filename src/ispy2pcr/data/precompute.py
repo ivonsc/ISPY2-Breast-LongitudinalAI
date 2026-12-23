@@ -84,9 +84,13 @@ def process(job):
     pid, visit, dce, seg, out, phases, phase_source, k, min_voxels, min_ftv_ml, qc, overwrite = job
     row = dict(pid=pid, visit=visit, path=os.path.join(out, f"{pid}_{visit}.npy"), source="idc",
                phase_source=phase_source)
-    return build_and_save(row, lambda: build_25d(dce, seg, phases=phases, k=k, slice_rule=slice_rule_for(visit),
-                                                 min_voxels=min_voxels, min_ftv_ml=min_ftv_ml),
-                          k, qc, overwrite)
+    def build():    # T1-T3 take the T0 phases; if a later visit lacks one, the nearest one ("clamped")
+        out = build_25d(dce, seg, phases=phases, k=k, slice_rule=slice_rule_for(visit), min_voxels=min_voxels,
+                        min_ftv_ml=min_ftv_ml, clamp_missing=visit != "T0")
+        if out[3]["phases_clamped"]:
+            row["phase_source"] = "clamped"
+        return out
+    return build_and_save(row, build, k, qc, overwrite)
 
 
 def process_crop(job):

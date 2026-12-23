@@ -125,20 +125,38 @@ def choose_slice(mask, rule, voi=None, min_voxels=50, min_ftv_ml=0.0, voxel_ml=N
     return int((zs.min() + zs.max()) // 2), "mask_midpoint"
 
 
+def clamp_phases(phases, available):
+    """Replace every phase absent from `available` by the nearest available TemporalPositionIdentifier
+    (ties -> the earlier one), e.g. late phase 6 of the T0 metadata in a later visit with positions 0-5 -> 5.
+    Returns (phases, clamped). Fails if clamping would make two channels the same phase."""
+    av = sorted(int(a) for a in available)
+    out = tuple(p if p in av else min(av, key=lambda a: (abs(a - p), a)) for p in phases)
+    if len(set(out)) < len(out):
+        raise ValueError(f"missing phases {[p for p in phases if p not in av]}; clamping to {out} repeats a phase; "
+                         f"available {av}")
+    return out, out != tuple(phases)
+
+
 def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoint", min_voxels=50,
-              min_ftv_ml=MIN_FTV_ML):
+              min_ftv_ml=MIN_FTV_ML, clamp_missing=False):
     """Return (x, mask_c, voi_c, info): x is float32 (n_phases*k, H, W) ordered
     [z-1: p0,p1,p2, z: ..., z+1: ...] exactly as the CBMS dataset; mask_c / voi_c are the tumour
     mask and VOI box at the centre slice (voi_c None if not VOLSER); info has geometry, the slice
     rule used, slice area, FTV and the phases used.
-    `phases`: (pre, early, late) TemporalPositionIdentifiers; None -> default_phases(n_times)."""
+    `phases`: (pre, early, late) TemporalPositionIdentifiers; None -> default_phases(n_times).
+    A requested phase absent from the series raises ValueError, unless clamp_missing=True: then it is replaced
+    by the nearest available one (clamp_phases) and info['phases_clamped'] is True (T1-T3 only: the phases
+    come from the T0 metadata and a few later visits have fewer temporal positions)."""
     ph, hdr = index_dce(dce_folder)
     n_times = len(ph)
     if phases is None:
         phases = default_phases(n_times)
     phases = tuple(int(p) for p in phases)
+    requested = phases
     missing = [p for p in phases if p not in ph]
-    if missing:
+    if missing and clamp_missing:
+        phases, _ = clamp_phases(phases, ph)
+    elif missing:
         raise ValueError(f"missing phases {missing}; available {sorted(ph)}")
     positions = [pos for pos, _ in ph[phases[0]]]
     for p in phases[1:]:        # channels are indexed by slice number: every phase needs the same grid
@@ -166,6 +184,7 @@ def build_25d(dce_folder, seg_folder, phases=None, k=3, slice_rule="mask_midpoin
     area = int(mask[zc].sum())
     info = dict(n_slices=nz, n_times=n_times,
                 phase_pre=phases[0], phase_early=phases[1], phase_late=phases[2],
+                phases_requested=",".join(map(str, requested)), phases_clamped=phases != requested,
                 slice_rule=rule_used, z_center=zc,
                 z_start=int(zm.min()) if len(zm) else -1, z_end=int(zm.max()) if len(zm) else -1,
                 voi_z_start=int(zv.min()) if len(zv) else -1, voi_z_end=int(zv.max()) if len(zv) else -1,

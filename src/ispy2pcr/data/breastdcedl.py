@@ -66,6 +66,7 @@ def build_25d_crop(entry, meta, k=3):
     sp, area = float(meta["xy_spacing"]), int(mask[zc].sum())
     info = dict(n_slices=nz, n_times=int(meta["n_times"]),
                 phase_pre=phases[0], phase_early=phases[1], phase_late=phases[2],
+                phases_requested=",".join(map(str, phases)), phases_clamped=False,
                 slice_rule="mask_midpoint", z_center=zc, z_start=int(zm.min()), z_end=int(zm.max()),
                 voi_z_start=-1, voi_z_end=-1, slice_area_px=area, slice_area_mm2=area * sp * sp,
                 ftv_voxels=int(mask.sum()), ftv_ml=float(meta["tum_vol"]) / 1000.0,
