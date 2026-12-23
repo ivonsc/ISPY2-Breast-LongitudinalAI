@@ -67,7 +67,8 @@ def data(tmp_path):
 
 
 def test_outputs_and_no_test_metrics(data):
-    out = run(data, "a")
+    top = run(data, "a")
+    out = top / "full"
     p = pd.read_csv(out / "predictions.csv")
     assert p.split.value_counts().to_dict() == {"train": 120, "val": 40, "test": 40}
     assert p.p_teacher.between(0, 1).all() and "pCR" not in p
@@ -80,10 +81,10 @@ def test_outputs_and_no_test_metrics(data):
     g = pd.read_csv(out / "c_grid.csv")
     assert g.selected.sum() == 1 and g.val_auroc[g.selected].item() == g.val_auroc.max()
     assert m.auroc["val"] == pytest.approx(g.val_auroc.max())
-    cfg = json.load(open(out / "config.json"))
-    assert cfg["selected_C"] == g.C[g.selected].item()
+    cfg = json.load(open(top / "config.json"))
+    assert cfg["feature_sets"]["full"]["selected_C"] == g.C[g.selected].item()
     coef = pd.read_csv(out / "coefficients.csv")
-    assert len(coef) == 6 + 7 + 3 + 10 and coef.coef.notna().all()
+    assert len(coef) == 6 + 10 + 3 + 10 and coef.coef.notna().all()
 
 
 def test_test_patients_do_not_influence_anything(data):
@@ -96,11 +97,17 @@ def test_test_patients_do_not_influence_anything(data):
     cols = [c for c in emb if c.startswith("img_")]
     emb.loc[emb.pid.isin(coh.pid[t]), cols] *= 50
     emb.to_csv(data / "emb.csv", index=False)
+    idx = pd.read_csv(data / "tens" / "tensors_index.csv")
+    idx.loc[idx.pid.isin(coh.pid[t]) & (idx.source == "idc"), "ftv_ml"] *= 30       # FTV path too
+    idx.to_csv(data / "tens" / "tensors_index.csv", index=False)
     b = run(data, "b")
-    for f in ("metrics.csv", "c_grid.csv", "coefficients.csv"):
+    for f in ("comparison.csv", "ftv_univariate.csv"):
         assert (a / f).read_text() == (b / f).read_text()
-    pa, pb = (pd.read_csv(x / "predictions.csv").query("split != 'test'") for x in (a, b))
-    pd.testing.assert_frame_equal(pa, pb)
+    for fs in step04.FEATURE_SETS:
+        for f in ("metrics.csv", "c_grid.csv", "coefficients.csv", "targets_train.csv"):
+            assert (a / fs / f).read_text() == (b / fs / f).read_text()
+        pa, pb = (pd.read_csv(x / fs / "predictions.csv").query("split != 'test'") for x in (a, b))
+        pd.testing.assert_frame_equal(pa, pb)
 
 
 def test_train_probabilities_are_out_of_fold(data):
@@ -111,13 +118,13 @@ def test_train_probabilities_are_out_of_fold(data):
                               expected_visits=n_visits(data)))
     df, emb_cols, _ = step04.load_data(args)
     assert df[df.split == "test"].pCR.isna().all()
-    p = pd.read_csv(out / "predictions.csv").set_index("pid")
+    p = pd.read_csv(out / "full" / "predictions.csv").set_index("pid")
     tr = df[df.split == "train"]
     f = tr.pid.map(p.fold)
-    C = json.load(open(out / "config.json"))["selected_C"]
+    C = json.load(open(out / "config.json"))["feature_sets"]["full"]["selected_C"]
     m = step04.make_model(emb_cols, 10, C).fit(tr[f != 2], tr.pCR[f != 2].astype(int))
     np.testing.assert_allclose(m.predict_proba(tr[f == 2])[:, 1], p.p_teacher[tr.pid[f == 2]], rtol=1e-6)
-    in_sample = joblib.load(out / "teacher.joblib").predict_proba(tr)[:, 1]
+    in_sample = joblib.load(out / "full" / "teacher.joblib").predict_proba(tr)[:, 1]
     assert not np.allclose(in_sample, p.p_teacher[tr.pid], atol=1e-3)
 
 
@@ -129,7 +136,9 @@ def test_ftv_ratios_use_corrected_t0_and_tum_vol_stays(data):
     for pid, k in FIXED.items():
         t0 = coh.tum_vol[pid] / 1000 * k
         assert f.FTV_T0[pid] == pytest.approx(t0, rel=1e-5)
-        assert f.FTV_T2_ratio[pid] == pytest.approx(idx.ftv_ml[(pid, "T2")] / t0, rel=1e-5)
+        t2 = idx.ftv_ml[(pid, "T2")]
+        assert f.FTV_T2_reduction[pid] == pytest.approx(1 - t2 / t0, rel=1e-5)
+        assert f.FTV_T2_logratio[pid] == pytest.approx(np.log(t2 + .01) - np.log(t0 + .01), rel=1e-5)
     other = f.index.difference(FIXED)
     np.testing.assert_allclose(f.FTV_T0[other], coh.tum_vol[other] / 1000)
     assert (f.missing_T1 == f.FTV_T1.isna()).all() and f.missing_T1.sum() > 0
@@ -159,7 +168,7 @@ def test_unfinished_stream_is_refused(data):
 
 
 def test_missing_exclude(data):
-    p = pd.read_csv(run(data, "a", "--missing", "exclude") / "predictions.csv")
+    p = pd.read_csv(run(data, "a", "--missing", "exclude") / "full" / "predictions.csv")
     assert 0 < len(p) < 200 and p.complete_visits.all()
 
 
@@ -184,3 +193,80 @@ def test_visit_with_only_one_series_is_absent(data):
 def test_almost_constant_probabilities_are_flagged(data, capsys):
     run(data, "a", "--c-grid", "1e-7")
     assert "almost constant" in capsys.readouterr().out
+
+
+def test_comparison_of_feature_sets(data):
+    out = run(data, "a")
+    c = pd.read_csv(out / "comparison.csv")
+    assert set(c.feature_set) == set(step04.FEATURE_SETS) and set(c.split) == {"train_oof", "val"}   # no test
+    assert len(c) == 8 and c.auroc.between(0, 1).all()
+    assert c.groupby("feature_set").n_features.first().to_dict() == dict(
+        clinical=6, clinical_emb=16, clinical_ftv=19, full=29)
+    for fs in step04.FEATURE_SETS:
+        m = pd.read_csv(out / fs / "metrics.csv").set_index("split")
+        assert c.query("feature_set == @fs and split == 'val'").auroc.item() == pytest.approx(m.auroc["val"])
+        oof = pd.read_csv(out / fs / "predictions.csv").query("split == 'train'")
+        assert oof.fold.tolist() == pd.read_csv(out / "full" / "predictions.csv").query("split == 'train'").fold.tolist()
+    # the FTV signal of the fake data (pCR -> larger drop) must reach the sets that see it
+    tr = c[c.split == "train_oof"].set_index("feature_set").auroc
+    assert tr["clinical_ftv"] > tr["clinical"] + .1
+
+
+def test_single_feature_set_and_edge_flag(data, capsys):
+    out = run(data, "a", "--feature-set", "clinical")
+    c = pd.read_csv(out / "comparison.csv")
+    assert set(c.feature_set) == {"clinical"} and not (out / "full").exists()
+    edge = c.c_at_edge.fillna("").iloc[0]
+    assert edge == {0.001: "lower", 0.1: "upper"}.get(c.C.iloc[0], "")
+    assert ("clinical: selected C" in capsys.readouterr().out) == bool(edge)
+    # C so small that every C gives the same ranking -> tie -> smallest C -> lower edge, warned
+    c = pd.read_csv(run(data, "b", "--feature-set", "clinical", "--c-grid", "1e-9", "1e-8") / "comparison.csv")
+    assert c.c_at_edge.iloc[0] == "lower" and "at the lower edge" in capsys.readouterr().out
+    c = pd.read_csv(run(data, "c", "--feature-set", "clinical", "--c-grid", "1e-6") / "comparison.csv")
+    assert c.c_at_edge.isna().all()                                 # a 1-value grid has no edge
+
+
+def test_existing_run_folder_is_refused(data):
+    run(data, "a", "--feature-set", "clinical")
+    with pytest.raises(SystemExit, match="another --run-name"):
+        run(data, "a")
+    old = data / "res" / "04_train_teacher" / "old"                 # layout of the first rdlab run
+    old.mkdir(parents=True)
+    (old / "targets_train.csv").write_text("pid,fold,p_teacher\n")
+    with pytest.raises(SystemExit, match="targets_train.csv"):
+        run(data, "old")
+
+
+def test_default_c_grid_reaches_1e4():
+    assert min(step04.C_GRID) == pytest.approx(1e-4) and max(step04.C_GRID) == pytest.approx(1e4)
+    assert len(step04.C_GRID) == 17
+
+
+def test_small_and_zero_ftv_are_kept(data):
+    """voi_fallback visits (FTV < 0.5 ml, or an empty mask) keep their real FTV: never NaN / absent."""
+    p = data / "tens" / "tensors_index.csv"
+    idx = pd.read_csv(p)
+    t1 = idx.index[idx.visit == "T1"]
+    idx["slice_rule"] = "max_area"
+    idx.loc[t1[0], ["ftv_ml", "slice_rule"]] = [0.0, "voi_fallback"]
+    idx.loc[t1[1], ["ftv_ml", "slice_rule"]] = [0.03, "voi_fallback"]
+    idx.to_csv(p, index=False)
+    f = pd.read_csv(run(data, "a") / "features.csv").set_index("pid")
+    zero, small = idx.pid[t1[0]], idx.pid[t1[1]]
+    assert f.FTV_T1[zero] == 0 and f.FTV_T1_reduction[zero] == 1 and f.missing_T1[zero] == 0
+    assert f.FTV_T1_logratio[zero] == pytest.approx(np.log(.01) - np.log(f.FTV_T0[zero] + .01))
+    assert f.FTV_T1[small] == pytest.approx(.03) and f.missing_T1[small] == 0
+    u = pd.read_csv(data / "res" / "04_train_teacher" / "a" / "ftv_univariate.csv").set_index("feature")
+    assert list(u.index) == step04.FTV and u.auroc_train.between(0, 1).all()
+    assert u.n["FTV_T0"] == 120 and (u.n[u.index != "FTV_T0"] < 120).all()
+    # pCR -> larger FTV drop in the fake data: reduction up, log-ratio down
+    assert u.auroc_train["FTV_T3_reduction"] > .6 and u.auroc_train["FTV_T3_logratio"] < .4
+
+
+def test_ok_visit_without_ftv_is_refused(data):
+    p = data / "tens" / "tensors_index.csv"
+    idx = pd.read_csv(p)
+    idx.loc[idx.index[idx.visit == "T2"][0], "ftv_ml"] = np.nan
+    idx.to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="without a valid ftv_ml"):
+        run(data, "a")

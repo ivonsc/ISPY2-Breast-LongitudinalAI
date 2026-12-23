@@ -1,39 +1,52 @@
 # %% [markdown]
 # # Step 4 — Teacher: clinical + T0 embedding + longitudinal FTV (privileged information)
 #
-# Logistic regression (class_weight="balanced") on:
-#   clinical   age, menopause, tum_vol, HR, HER2, TripleNeg (as CBMS; tum_vol NOT corrected)
-#   embedding  T0 CBMS CNN embedding (step 03) -> standardised -> PCA (--pca-components)
-#   FTV        FTV_T0..T3 (ml), FTV_Tk / FTV_T0 (k = 1..3), indicators of absent visit T1..T3
-# No T1–T3 embeddings (2026-12-19): FTV does not depend on the image geometry.
-# FTV_T0 = tum_vol / 1000, corrected in the patients of ispy2pcr.data.spacing.SPACING_FIX;
-# FTV_T1..T3 = ftv_ml of the IDC rows in tensors_index.csv.
+# Logistic regression (class_weight="balanced"). Feature sets (--feature-set; default: all four, same protocol):
+#   clinical      age, menopause, tum_vol, HR, HER2, TripleNeg (as CBMS; tum_vol NOT corrected)
+#   clinical_emb  clinical + T0 CBMS CNN embedding (step 03) -> standardised -> PCA (--pca-components)
+#   clinical_ftv  clinical + FTV features
+#   full          clinical + embedding + FTV features   (the teacher of step 05)
+# FTV features (no T1–T3 embeddings, 2026-12-19: FTV does not depend on the image geometry):
+#   FTV_T0..T3                     ml
+#   FTV_Tk_logratio  (k = 1..3)    log(FTV_Tk + eps) - log(FTV_T0 + eps)     (eps = --ftv-eps, fixed a priori)
+#   FTV_Tk_reduction (k = 1..3)    1 - FTV_Tk / FTV_T0
+#   missing_Tk       (k = 1..3)    1 if the visit is absent (its FTV features are imputed with the train median)
+# FTV_T0 = tum_vol / 1000, corrected in the 4 patients of ispy2pcr.data.spacing.SPACING_FIX.
+# FTV_T1..T3 = ftv_ml of the IDC rows of tensors_index.csv: voxels of the whole tumour mask x voxel volume (step 02),
+# independent of the slice rule; voi_fallback visits keep their real (small, possibly 0) FTV.
 #
-# Protocol:
+# Protocol (identical for every feature set):
 # - Imputation, scaling and PCA are inside the pipeline: fitted on train only (on the training folds in OOF).
-# - C: best validation AUROC of the model fitted on the whole train split (ties -> smallest C).
-# - Train probabilities are OUT-OF-FOLD (stratified --folds), the ones to distil from in step 05. Val and
-#   test probabilities come from the model fitted on the whole train split.
+# - C: best validation AUROC of the model fitted on the whole train split (ties -> smallest C). A C at the edge
+#   of the grid is reported (c_at_edge).
+# - Train probabilities are OUT-OF-FOLD (stratified --folds, same folds for every set), the ones to distil from in
+#   step 05. Val and test probabilities come from the model fitted on the whole train split.
 # - The pCR of the test patients is discarded on reading; no test metric is computed (step 06 does it).
 # Caveats: validation metrics are optimistic (C was chosen there). The T0 embedding comes from the CBMS
 # CNN, which was trained with the train labels, so OOF removes the leak of the teacher, not that of the CNN.
-# class_weight="balanced" shifts probabilities towards a 50 % prior.
+# class_weight="balanced" shifts probabilities towards a 50 % prior. The univariate FTV AUROCs use train labels
+# only and are descriptive (no feature selection is made from them).
 #
 # Usage:
 #     python scripts/04_train_teacher.py --cohort results/cohort/default/cohort.csv \
 #         --tensors $DATA_ROOT/tensors --run-name main      # --embeddings: default EMBEDDINGS (rdlab run emb_T0)
 # On rdlab: slurm/04_train_teacher.sbatch.
 # Outputs (results/04_train_teacher/<run_name>/):
-#     targets_train.csv pid, fold, p_teacher: the ONLY file step 05 may read (train, out-of-fold). Val and test
-#                       teacher probabilities use the T1–T3 of those patients: never for training, early
-#                       stopping or lambda selection of the student. Reject runs with allow_incomplete=true.
-#     predictions.csv   pid, split, fold (train), p_teacher, complete_visits (val and test for step 06)
-#     c_grid.csv        validation AUROC per C
-#     metrics.csv       train (OOF) and val: AUROC [95 % CI], Brier, SD of the
-#                       probabilities (near 0 = useless as soft targets); val also at its Youden threshold
-#     coefficients.csv  standardised coefficients of the final model
-#     features.csv      FTV features per patient; ftv_t0_corrections.csv
-#     teacher.joblib, config.json
+#     comparison.csv          one row per feature set x split (train_oof, val): AUROC [95 % CI], Brier, SD, C,
+#                             c_at_edge ("", "lower" or "upper")
+#     An existing run folder is never reused (refused): every run writes a fresh <run_name>.
+#     ftv_univariate.csv      train AUROC of every FTV feature (patients where it is present)
+#     features.csv            FTV features per patient; ftv_t0_corrections.csv; config.json
+#     <feature_set>/
+#       targets_train.csv     pid, fold, p_teacher: the ONLY file step 05 may read (train, out-of-fold); step 05
+#                             uses full/. Val and test teacher probabilities use the T1–T3 of those patients: never
+#                             for training, early stopping or lambda selection of the student.
+#                             Reject runs with allow_incomplete=true.
+#       predictions.csv       pid, split, fold (train), p_teacher, complete_visits (val and test for step 06)
+#       c_grid.csv            validation AUROC per C
+#       metrics.csv           train (OOF) and val: AUROC [95 % CI], Brier, SD of the probabilities (near 0 = useless
+#                             as soft targets); val also at its Youden threshold
+#       coefficients.csv      standardised coefficients of the final model; teacher.joblib
 
 # %%
 import argparse
@@ -63,10 +76,14 @@ from ispy2pcr.eval.metrics import bootstrap_ci, threshold_metrics, youden_thresh
 
 CLIN = ["age", "menopause", "tum_vol", "HR", "HER2", "TripleNeg"]
 LATER = ["T1", "T2", "T3"]
-FTV = ["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_ratio" for v in LATER]
+FTV = (["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_logratio" for v in LATER]
+       + [f"FTV_{v}_reduction" for v in LATER])
 MISSING = [f"missing_{v}" for v in LATER]
+FEATURE_SETS = {"clinical": (False, False), "clinical_emb": (True, False),     # name -> (embedding, FTV)
+                "clinical_ftv": (False, True), "full": (True, True)}
+FTV_EPS = 0.01      # ml (~14 voxels of 0.6 x 0.6 x 2 mm), fixed a priori (2026-12-24) before seeing its effect
 MIN_SD = 0.05       # warning only
-C_GRID = [float(c) for c in np.logspace(-4, 2, 13)]
+C_GRID = [float(c) for c in np.logspace(-4, 4, 17)]
 EMBEDDINGS = "results/03_embeddings/emb_T0/embeddings_T0.csv"      # step 03 on rdlab, --visits T0, 982 patients
 
 
@@ -100,14 +117,17 @@ def check_stream_complete(tensors, index, pids, expected, allow):
     return problems, n
 
 
-def ftv_features(cohort, index):
-    """FTV_T0..T3 (ml), ratios to T0 and absent-visit indicators; NaN where the visit is absent."""
+def ftv_features(cohort, index, eps=FTV_EPS):
+    """FTV_T0..T3 (ml), log-ratio and relative reduction to T0, absent-visit indicators; NaN where absent."""
     f = pd.DataFrame({"pid": cohort.pid.to_numpy()})
     f["FTV_T0"] = [ftv_t0_ml(p, v) for p, v in zip(cohort.pid, cohort.tum_vol)]
+    if not (f.FTV_T0 > 0).all():
+        raise SystemExit(f"FTV_T0 <= 0 for {f.pid[f.FTV_T0 <= 0].tolist()[:3]}: the relative reduction is undefined")
     for v in LATER:
         ftv = index[index.visit == v].set_index("pid").ftv_ml
         f[f"FTV_{v}"] = f.pid.map(ftv)
-        f[f"FTV_{v}_ratio"] = f[f"FTV_{v}"] / f.FTV_T0
+        f[f"FTV_{v}_logratio"] = np.log(f[f"FTV_{v}"] + eps) - np.log(f.FTV_T0 + eps)
+        f[f"FTV_{v}_reduction"] = 1 - f[f"FTV_{v}"] / f.FTV_T0
         f[f"missing_{v}"] = f[f"FTV_{v}"].isna().astype(int)
     return f[["pid"] + FTV + MISSING]
 
@@ -120,6 +140,11 @@ def load_data(args):
         raise SystemExit("duplicated pids or missing tum_vol in the cohort")
     index = pd.read_csv(os.path.join(args.tensors, "tensors_index.csv"))
     index = index[(index.status == "ok") & (index.source == "idc") & index.visit.isin(LATER)]
+    bad = index[~(index.ftv_ml >= 0)]           # also NaN: an ok visit always has an FTV (0 if the mask is empty)
+    if len(bad):
+        raise SystemExit(f"{len(bad)} ok IDC visits without a valid ftv_ml, e.g. {bad[['pid', 'visit']].values[:3]}")
+    if index.duplicated(["pid", "visit"]).any():
+        raise SystemExit("duplicated pid-visit rows in tensors_index.csv")
     stream = check_stream_complete(args.tensors, index, set(coh.pid), args.expected_visits, args.allow_incomplete)
     emb = pd.read_csv(args.embeddings)
     if set(emb.visit) != {"T0"}:
@@ -128,7 +153,7 @@ def load_data(args):
     absent = set(coh.pid) - set(emb.pid)
     if absent:
         raise SystemExit(f"{len(absent)} cohort patients without T0 embedding, e.g. {sorted(absent)[:3]}")
-    ftv = ftv_features(coh, index)
+    ftv = ftv_features(coh, index, getattr(args, "ftv_eps", FTV_EPS))
     df = (coh[["pid", "split", "pCR"] + CLIN].merge(ftv, on="pid", validate="1:1")
           .merge(emb[["pid"] + emb_cols], on="pid", validate="1:1")).copy()      # copy: defragment
     df["complete_visits"] = df[MISSING].sum(axis=1) == 0
@@ -137,15 +162,18 @@ def load_data(args):
     return df, emb_cols, stream
 
 
-def make_model(emb_cols, n_pca, C=1.0, seed=0):
+def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full"):
+    use_emb, use_ftv = FEATURE_SETS[feature_set]
+
     def imp(strategy):      # keep_empty_features: a fold where nobody has a visit keeps its column
         return SimpleImputer(strategy=strategy, keep_empty_features=True)
-    pre = ColumnTransformer([
-        ("clin", imp("most_frequent"), ["menopause"]),
-        ("num", imp("median"), [c for c in CLIN if c != "menopause"] + FTV),
-        ("miss", "passthrough", MISSING),
-        ("emb", make_pipeline(StandardScaler(), PCA(n_pca, svd_solver="full")), emb_cols),
-    ], verbose_feature_names_out=False)
+    parts = [("clin", imp("most_frequent"), ["menopause"]),
+             ("num", imp("median"), [c for c in CLIN if c != "menopause"] + (FTV if use_ftv else []))]
+    if use_ftv:
+        parts.append(("miss", "passthrough", MISSING))
+    if use_emb:
+        parts.append(("emb", make_pipeline(StandardScaler(), PCA(n_pca, svd_solver="full")), emb_cols))
+    pre = ColumnTransformer(parts, verbose_feature_names_out=False)
     return make_pipeline(pre, StandardScaler(),
                          LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=seed))
 
@@ -177,43 +205,30 @@ def metrics_row(name, y, p, seed):
                 auroc_ci_high=hi, brier=brier_score_loss(y, p), p_sd=float(np.std(p)))
 
 
+def ftv_univariate(train):
+    """Train AUROC of each FTV feature on the patients where it is present (> 0.5: higher value -> pCR)."""
+    rows = []
+    for c in FTV:
+        ok = train[c].notna()
+        y = train.pCR[ok].astype(int)
+        rows.append(dict(feature=c, n=int(ok.sum()), n_pcr=int(y.sum()),
+                         auroc_train=roc_auc_score(y, train[c][ok]) if y.nunique() == 2 else np.nan))
+    return pd.DataFrame(rows)
+
+
 def md5(path):
     with open(path, "rb") as f:
         return hashlib.md5(f.read()).hexdigest()
 
 
-# %%
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
-    ap.add_argument("--embeddings", default=EMBEDDINGS, help="embeddings_T0.csv of step 03 (default %(default)s)")
-    ap.add_argument("--tensors", required=True, help="folder with tensors_index.csv and idc_manifest.csv (00c)")
-    ap.add_argument("--pca-components", type=int, default=10,
-                    help="fixed a priori (~74%% of the embedding variance, no label used)")
-    ap.add_argument("--c-grid", type=float, nargs="+", default=C_GRID)
-    ap.add_argument("--folds", type=int, default=5)
-    ap.add_argument("--missing", choices=["indicator", "exclude"], default="indicator",
-                    help="patients without some visit: indicators + train median (default), or leave them out")
-    ap.add_argument("--expected-visits", type=int, default=2225,
-                    help="T1-T3 patient-visits of the cohort in the full IDC manifest (2225 on 2026-12-19)")
-    ap.add_argument("--allow-incomplete", action="store_true",
-                    help="count visits that 00c has not finished as absent (testing only)")
-    ap.add_argument("--run-name", default="default")
-    ap.add_argument("--results", default="results")
-    ap.add_argument("--seed", type=int, default=0)
-    args = ap.parse_args(argv)
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-
-    df, emb_cols, (problems, n_manifest) = load_data(args)
-    train, val, test = (df[df.split == s].reset_index(drop=True) for s in ("train", "val", "test"))
-    print(f"patients: train {len(train)}, val {len(val)}, test {len(test)} (no test metric is computed)")
-    print("absent visits: " + ", ".join(f"{v} {int(df[f'missing_{v}'].sum())}" for v in LATER))
-
-    model = make_model(emb_cols, args.pca_components, seed=args.seed)
+def fit_feature_set(name, train, val, test, emb_cols, args, out):
+    """Same protocol for every feature set; writes <out>/<name>/ and returns (comparison rows, config)."""
+    d = os.path.join(out, name)
+    os.makedirs(d, exist_ok=True)
+    model = make_model(emb_cols, args.pca_components, seed=args.seed, feature_set=name)
     C, grid = choose_c(model, train, val, args.c_grid)
-    if C in (min(args.c_grid), max(args.c_grid)) and len(args.c_grid) > 1:
-        print(f"WARNING: selected C={C:g} is at the edge of the grid")
+    edge = ("" if len(args.c_grid) < 2 else "lower" if C == min(args.c_grid)
+            else "upper" if C == max(args.c_grid) else "")     # lower edge: often a flat val AUROC (ties -> smallest)
     model.set_params(logisticregression__C=C)
     p_oof, fold = oof_probabilities(model, train, args.folds, args.seed)
     model.fit(train, train.pCR.astype(int))
@@ -227,38 +242,100 @@ def main(argv=None):
     rows[1].update(threshold_metrics(y_val, p_val, youden_threshold(y_val, p_val)))
     metrics = pd.DataFrame(rows)
 
-    out = os.path.join(args.results, "04_train_teacher", args.run_name)
-    os.makedirs(out, exist_ok=True)
     pred[["pid", "split", "fold", "p_teacher", "complete_visits"]].to_csv(
-        os.path.join(out, "predictions.csv"), index=False)
+        os.path.join(d, "predictions.csv"), index=False)
     pred.loc[pred.split == "train", ["pid", "fold", "p_teacher"]].to_csv(
-        os.path.join(out, "targets_train.csv"), index=False)
-    grid.to_csv(os.path.join(out, "c_grid.csv"), index=False)
-    metrics.to_csv(os.path.join(out, "metrics.csv"), index=False)
+        os.path.join(d, "targets_train.csv"), index=False)
+    grid.to_csv(os.path.join(d, "c_grid.csv"), index=False)
+    metrics.to_csv(os.path.join(d, "metrics.csv"), index=False)
     pd.DataFrame(dict(feature=model[:-1].get_feature_names_out(), coef=model[-1].coef_[0])).to_csv(
-        os.path.join(out, "coefficients.csv"), index=False)
+        os.path.join(d, "coefficients.csv"), index=False)
+    joblib.dump(model, os.path.join(d, "teacher.joblib"))
+    cfg = dict(selected_C=C, c_at_edge=edge, n_features=len(model[-1].coef_[0]))
+    if FEATURE_SETS[name][0]:
+        cfg["pca_explained_variance"] = float(
+            model[0].named_transformers_["emb"][-1].explained_variance_ratio_.sum())
+    comp = metrics[["split", "n", "n_pcr", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "p_sd"]].copy()
+    comp.insert(0, "feature_set", name)
+    comp["C"], comp["c_at_edge"], comp["n_features"] = C, edge, cfg["n_features"]
+    return comp, cfg
+
+
+# %%
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
+    ap.add_argument("--embeddings", default=EMBEDDINGS, help="embeddings_T0.csv of step 03 (default %(default)s)")
+    ap.add_argument("--tensors", required=True, help="folder with tensors_index.csv and idc_manifest.csv (00c)")
+    ap.add_argument("--feature-set", choices=[*FEATURE_SETS, "all"], default="all",
+                    help="one feature set, or all four with the same protocol (default)")
+    ap.add_argument("--pca-components", type=int, default=10,
+                    help="fixed a priori (no label used; 77%% of the embedding variance on rdlab)")
+    ap.add_argument("--c-grid", type=float, nargs="+", default=C_GRID, help="default 1e-4 .. 1e4 (17 values)")
+    ap.add_argument("--ftv-eps", type=float, default=FTV_EPS,
+                    help="ml added inside the log of the FTV log-ratio (fixed a priori, do not tune)")
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--missing", choices=["indicator", "exclude"], default="indicator",
+                    help="patients without some visit: indicators + train median (default), or leave them out")
+    ap.add_argument("--expected-visits", type=int, default=2225,
+                    help="T1-T3 patient-visits of the cohort in the full IDC manifest (2225 on 2026-12-19)")
+    ap.add_argument("--allow-incomplete", action="store_true",
+                    help="count visits that 00c has not finished as absent (testing only)")
+    ap.add_argument("--run-name", default="default")
+    ap.add_argument("--results", default="results")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    sets = list(FEATURE_SETS) if args.feature_set == "all" else [args.feature_set]
+
+    df, emb_cols, (problems, n_manifest) = load_data(args)
+    train, val, test = (df[df.split == s].reset_index(drop=True) for s in ("train", "val", "test"))
+    print(f"patients: train {len(train)}, val {len(val)}, test {len(test)} (no test metric is computed)")
+    print("absent visits: " + ", ".join(f"{v} {int(df[f'missing_{v}'].sum())}" for v in LATER))
+
+    out = os.path.join(args.results, "04_train_teacher", args.run_name)
+    stale = [f for f in ("targets_train.csv", "comparison.csv") if os.path.exists(os.path.join(out, f))]
+    if stale:       # an older layout (targets at the top) or another run would be mixed with this one
+        raise SystemExit(f"{out} already has {', '.join(stale)}: use another --run-name (RUN_NAME in the sbatch)")
+    os.makedirs(out, exist_ok=True)
+    uni = ftv_univariate(train)
+    uni.to_csv(os.path.join(out, "ftv_univariate.csv"), index=False)
+    print("train AUROC of each FTV feature (patients where present; > 0.5: higher -> pCR):")
+    print(uni.round(3).to_string(index=False))
+
+    comps, per_set = [], {}
+    for name in sets:
+        comp, per_set[name] = fit_feature_set(name, train, val, test, emb_cols, args, out)
+        comps.append(comp)
+    comparison = pd.concat(comps, ignore_index=True)
+    comparison.to_csv(os.path.join(out, "comparison.csv"), index=False)
+
     df[["pid", "split"] + FTV + MISSING].to_csv(os.path.join(out, "features.csv"), index=False)
     fix = df[df.pid.isin(SPACING_FIX)]
     pd.DataFrame(dict(pid=fix.pid, split=fix.split, tum_vol_ml=fix.tum_vol / 1000,
                       factor=[SPACING_FIX[p][1] for p in fix.pid], FTV_T0=fix.FTV_T0)).to_csv(
         os.path.join(out, "ftv_t0_corrections.csv"), index=False)
-    joblib.dump(model, os.path.join(out, "teacher.joblib"))
-    pca = model[0].named_transformers_["emb"][-1]
-    cfg = dict(vars(args), selected_C=C, pca_explained_variance=float(pca.explained_variance_ratio_.sum()),
-               n=dict(train=len(train), val=len(val), test=len(test)), manifest_visits=n_manifest,
-               stream_problems=problems,
+    cfg = dict(vars(args), feature_sets=per_set, n=dict(train=len(train), val=len(val), test=len(test)),
+               manifest_visits=n_manifest, stream_problems=problems,
                sklearn=sklearn.__version__, md5={k: md5(p) for k, p in dict(
                    cohort=args.cohort, embeddings=args.embeddings,
                    index=os.path.join(args.tensors, "tensors_index.csv")).items()})
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
-    print(f"C = {C:g} | PCA {args.pca_components} components, {cfg['pca_explained_variance']:.0%} of the variance")
-    print(metrics.round(3).to_string(index=False))
-    if metrics.p_sd[0] < MIN_SD:
-        print(f"WARNING: SD of the train p_teacher = {metrics.p_sd[0]:.3f}: almost constant, distilling it only pulls "
+
+    print(f"\ncomparison (C chosen on val AUROC, grid {min(args.c_grid):g}..{max(args.c_grid):g}; "
+          "val metrics are optimistic):")
+    print(comparison.round(3).to_string(index=False))
+    for name, c in per_set.items():
+        if c["c_at_edge"]:
+            print(f"WARNING: {name}: selected C={c['selected_C']:g} is at the {c['c_at_edge']} edge of the grid")
+    low = comparison[(comparison.split == "train_oof") & (comparison.p_sd < MIN_SD)]
+    for name, sd in zip(low.feature_set, low.p_sd):
+        print(f"WARNING: {name}: SD of the train p_teacher = {sd:.3f}: almost constant, distilling it only pulls "
               "the student to 0.5 (C too small?)")
-    print(f"-> {out}")
-    return metrics
+    print(f"-> {out}  (step 05 reads {os.path.join(out, 'full', 'targets_train.csv')})")
+    return comparison
 
 
 if __name__ == "__main__":
