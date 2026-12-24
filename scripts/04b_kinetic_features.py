@@ -34,7 +34,9 @@ VISITS = ["T0", "T1", "T2", "T3"]
 LATER = VISITS[1:]
 FEATS = ["PE", "LE", "SER"]
 KIN = ([f"{f}_{v}" for v in VISITS for f in FEATS] + [f"d{f}_{v}" for v in LATER for f in FEATS])
-FLAGS = ["kin_nan_T0"] + [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan")]
+FLAGS = ["kin_nan_T0"] + [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan", "seg_excluded")]
+# seg_excluded_<v> (2026-12-24): the 02e SEG of the visit did not pass the transposed-SEG checks -> no mask, kinetics
+# NaN (kin_nan = 1), counted as absent for kinetics only (missing_<v> stays the FTV / tensor presence)
 SER_EPS = 1e-3
 
 
@@ -56,7 +58,7 @@ def md5(path):
         return hashlib.md5(f.read()).hexdigest()
 
 
-def build(coh, index, vm, args):
+def build(coh, index, vm, args, excluded=frozenset()):
     rows, problems = [], []
     idx = index.set_index(["pid", "visit"])
     for pid in coh.pid:
@@ -69,10 +71,12 @@ def build(coh, index, vm, args):
         for v in LATER:
             present = (pid, v) in idx.index
             r[f"missing_{v}"] = int(not present)
-            r[f"voi_fallback_{v}"] = r[f"clamped_{v}"] = r[f"kin_nan_{v}"] = 0
+            r[f"voi_fallback_{v}"] = r[f"clamped_{v}"] = r[f"kin_nan_{v}"] = r[f"seg_excluded_{v}"] = 0
             k = dict(PE=np.nan, LE=np.nan, SER=np.nan)
             if present:
-                if (pid, v) not in vm.index:
+                if (pid, v) in excluded:
+                    r[f"seg_excluded_{v}"] = r[f"kin_nan_{v}"] = 1
+                elif (pid, v) not in vm.index:
                     problems.append((pid, v))
                     r[f"kin_nan_{v}"] = 1
                 else:
@@ -119,8 +123,11 @@ def main(argv=None):
         raise SystemExit(f"{len(miss0)} patients without an ok T0 tensor, e.g. {miss0[:3]}")
     later = index[index.visit.isin(LATER) & index.pid.isin(coh.pid)]
     vm = pd.read_csv(os.path.join(args.visit_masks, "visit_masks.csv"))
+    excluded = set(map(tuple, vm[vm.status.astype(str).str.startswith("excluded")][["pid", "visit"]].values))
     vm = vm[vm.status == "ok"].set_index(["pid", "visit"])
-    df, problems = build(coh, later, vm, args)
+    df, problems = build(coh, later, vm, args, excluded)
+    for p in sorted(excluded & set(zip(later.pid, later.visit))):
+        print(f"WARNING: {p[0]} {p[1]}: 02e SEG excluded (transposed-SEG checks) -> kinetics NaN, seg_excluded = 1")
     if problems and not args.allow_missing_masks:
         raise SystemExit(f"{len(problems)} T1-T3 visits have a tensor but no ok 02e mask (not absent visits), e.g. "
                          f"{problems[:3]}: rerun 02e, or --allow-missing-masks")

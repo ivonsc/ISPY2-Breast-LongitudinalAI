@@ -88,3 +88,18 @@ def test_kinetic_cli_and_full_kin(tmp_path):
     assert "full_kin" in set(c.feature_set) and (c[c.feature_set == "full_kin"].role == "ablation").all()
     coef = pd.read_csv(out / "full_kin" / "coefficients.csv")
     assert {"SER_T0", "dPE_T1", "clamped_T1"} <= set(coef.feature)
+
+
+def test_seg_excluded_visit_is_absent_for_kinetics(tmp_path):
+    make_fake_teacher_data(tmp_path)
+    vm = _visit_data(tmp_path)
+    v = pd.read_csv(tmp_path / "vm" / "visit_masks.csv")
+    i = 2
+    v.loc[i, "status"] = "excluded: transposed SEG: orientation check failed"
+    os.remove(tmp_path / "vm" / f"{v.pid[i]}_{v.visit[i]}_mask.npy")
+    v.to_csv(tmp_path / "vm" / "visit_masks.csv", index=False)
+    df = run04b(tmp_path).set_index("pid")            # not refused: excluded is not a missing 02e mask
+    r = df.loc[v.pid[i]]
+    assert r[f"seg_excluded_{v.visit[i]}"] == 1 and r[f"kin_nan_{v.visit[i]}"] == 1
+    assert np.isnan(r[f"PE_{v.visit[i]}"]) and r[f"missing_{v.visit[i]}"] == 0     # FTV presence unchanged
+    assert df[[c for c in df if c.startswith("seg_excluded_")]].to_numpy().sum() == 1

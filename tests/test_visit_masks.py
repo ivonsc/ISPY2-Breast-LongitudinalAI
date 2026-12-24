@@ -40,3 +40,48 @@ def test_visit_masks(tmp_path):
     assert step02e.main(["--tensors", str(tmp_path / "tens"), "--out", str(tmp_path / "vm"), "--dicom-dir",
                          str(tmp_path / "tmp"), "--source", str(idc), "--results", str(tmp_path / "res")]) == 0
     assert len(pd.read_csv(tmp_path / "vm" / "visit_masks.csv")) == len(vm)
+
+
+def _transposed_case(h=20, w=30, nz=5, z=2):
+    """Tensor (9, h, w) with an enhancing tumour; SEG in (w, h) orientation (its transpose)."""
+    rng = np.random.default_rng(0)
+    x = rng.random((9, h, w)).astype(np.float32) * 10 + 100
+    x[4, 4:9, 18:26] += 150                                  # early enhancement of the tumour at rows 4-8, cols 18-25
+    m = np.zeros((nz, h, w), bool)
+    m[z, 4:9, 18:26] = True
+    m[z + 1, 5:8, 19:24] = True
+    seg = np.swapaxes(m, 1, 2)                               # what the SEG gives: (nz, w, h)
+    voi = np.swapaxes(np.ones_like(m), 1, 2)
+    row = dict(ftv_voxels=int(m.sum()), pixel_spacing=0.7, slice_thickness=2.0, z_start=z, z_end=z + 1, z_center=z,
+               ftv_ml=float(m.sum() * 0.7 ** 2 * 2.0 / 1000))
+    return x, seg, voi, row, m
+
+
+def test_transposed_seg_accepted():
+    x, seg, voi, row, m = _transposed_case()
+    mt, vt, info, reason = step02e.check_transposed(seg, voi, x, row)
+    assert reason == "" and (mt == m).all() and vt.shape == m.shape
+    assert info["enh_in"] > info["enh_bg"] and np.isclose(info["ftv_ml_recomputed"], row["ftv_ml"])
+
+
+def test_transposed_seg_ftv_mismatch_excluded():
+    x, seg, voi, row, _ = _transposed_case()
+    row["ftv_ml"] *= 1.1
+    assert "FTV" in step02e.check_transposed(seg, voi, x, row)[3]
+
+
+def test_transposed_seg_orientation_failure_excluded():
+    x, seg, voi, row, _ = _transposed_case()
+    x[4] = x[3]                                              # enhancement where the UNtransposed mask would lie
+    x[4, 18:26, 4:9] += 150
+    assert "orientation" in step02e.check_transposed(seg, voi, x, row)[3]
+    x, seg, voi, row, m = _transposed_case()
+    x[4] = x[3]                                              # enhancement where a 90-degree rotation would put it
+    x[4][np.rot90(seg[2], 1)[:20, :30]] += 150
+    assert "orientation" in step02e.check_transposed(seg, voi, x, row)[3]
+
+
+def test_transposed_seg_uses_seg_spacing():
+    x, seg, voi, row, _ = _transposed_case()
+    assert "FTV" in step02e.check_transposed(seg, voi, x, row, seg_spacing=[0.7, 0.8])[3]
+    assert step02e.check_transposed(seg, voi, x, row, seg_spacing=[0.7, 0.7])[3] == ""

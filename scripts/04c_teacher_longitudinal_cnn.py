@@ -107,7 +107,7 @@ def visit_roi(x, cy, cx, scale, size):
     return (r - lo) / (hi - lo + EPS), pad
 
 
-def build_rois(coh, index, t0mi, vm, meta, args):
+def build_rois(coh, index, t0mi, vm, meta, args, excluded=frozenset()):
     """X (N, 4, 9, S, S) float16, present (N, 4) bool, per-visit table."""
     S = args.roi_size
     X = np.zeros((len(coh), 4, 9, S, S), np.float16)
@@ -125,6 +125,8 @@ def build_rois(coh, index, t0mi, vm, meta, args):
                 m = t0mi.loc[pid]
                 X[i, j], r["pad"] = visit_roi(x, m.cy, m.cx, 1.0, S)
                 r.update(present=1, scale=1.0, cy=m.cy, cx=m.cx, roi_centre=m.get("roi_centre", ""))
+            elif (pid, v) in excluded:       # 02e SEG failed the transposed-SEG checks: image absent, FTV kept
+                r["dropped"] = "seg_excluded"
             elif (pid, v) not in vm.index:
                 raise SystemExit(f"{pid} {v}: tensor but no ok 02e mask (rerun 02e)")
             else:
@@ -297,6 +299,7 @@ def main(argv=None):
         raise SystemExit(f"{len(miss0)} patients without an ok T0 tensor, e.g. {miss0[:3]}")
     t0mi = pd.read_csv(os.path.join(args.t0_masks, "masks_index.csv")).set_index("pid")
     vm = pd.read_csv(os.path.join(args.visit_masks, "visit_masks.csv"))
+    excluded = set(map(tuple, vm[vm.status.astype(str).str.startswith("excluded")][["pid", "visit"]].values))
     vm = vm[vm.status == "ok"].set_index(["pid", "visit"])
     meta = pd.read_csv(args.meta).set_index("pid")
     ftv = step04.ftv_features(coh, later)
@@ -310,10 +313,11 @@ def main(argv=None):
             raise SystemExit(f"{args.kinetic}: patients or absent visits differ from the tensor index (rerun 04b)")
         D = D.merge(kin[["pid"] + kin_cols], on="pid", validate="1:1")
     t0 = time.time()
-    X, present, rois = build_rois(coh, index, t0mi, vm, meta, args)
+    X, present, rois = build_rois(coh, index, t0mi, vm, meta, args, excluded)
     print(f"ROIs {X.shape} in {time.time() - t0:.0f} s; present per visit: "
           + ", ".join(f"{v} {int(present[:, j].sum())}" for j, v in enumerate(VISITS))
-          + f"; clamped dropped {int((rois.dropped == 'clamped').sum())}; window padding > 10 %: "
+          + f"; clamped dropped {int((rois.dropped == 'clamped').sum())}, SEG excluded "
+            f"{int((rois.dropped == 'seg_excluded').sum())}; window padding > 10 %: "
             f"{int((rois.pad.fillna(0) > 0.1).sum())}")
     os.makedirs(out, exist_ok=True)
     rois.to_csv(os.path.join(out, "rois.csv"), index=False)
