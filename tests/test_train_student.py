@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,7 +25,13 @@ def make_fake_student_data(root, n=(40, 20, 20), seed=0, hw=16):
     pid = [f"ISPY2-{i:06d}" for i in range(N)]
     split = np.repeat(["train", "val", "test"], n)
     y = np.tile([0, 1], N // 2 + 1)[:N]
-    coh = pd.DataFrame(dict(pid=pid, cohort="ISPY2", split=split, pCR=y))
+    rc = np.random.default_rng(seed + 100)        # own stream: the image tensors stay as before
+    coh = pd.DataFrame(dict(pid=pid, cohort="ISPY2", split=split, pCR=y, age=rc.normal(50, 10, N),
+                            menopause=rc.integers(0, 2, N).astype(float), tum_vol=rc.lognormal(3, 1, N),
+                            HR=rc.integers(0, 2, N).astype(float), HER2=rc.integers(0, 2, N).astype(float),
+                            TripleNeg=rc.integers(0, 2, N).astype(float)))
+    coh.loc[[1, 5], "menopause"] = np.nan                               # imputed with the train mode
+    coh.loc[N - 1, "HR"] = np.nan                                       # a test patient: train median
     pd.concat([coh, pd.DataFrame([dict(pid="ISPY1-1", cohort="ISPY1", split="external", pCR=1)])]).to_csv(
         root / "cohort.csv", index=False)
     tens = root / "tens"
@@ -203,6 +210,79 @@ def test_resnet18_student_fixed_schedule(data, capsys):
     assert "roi_fallback=1" in capsys.readouterr().out
     p = pd.read_csv(out / "predictions.csv")
     assert set(p.split) == {"val", "test"} and p.p_student.between(0, 1).all()
+
+
+def test_multimodal_student(data, capsys):
+    _fake_masks(data)
+    out = run(data, "mm", "--arch", "resnet18", "--recipe", "reg_short", "--roi-size", "8", "--masks",
+              str(data / "m"), "--reg-epochs", "2", "--resnet-weights", "none", "--lambdas", "0", "0.5")
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["student_inputs"] == "image_clinical" and cfg["clinical_columns"] == step05.CLIN
+    pre = joblib.load(out / "clinical_preprocessor.joblib")
+    coh = pd.read_csv(data / "cohort.csv")
+    tr = coh[(coh.cohort == "ISPY2") & (coh.split == "train")]
+    assert cfg["clinical_imputer"]["menopause"] == tr.menopause.mode().iloc[0]           # train only
+    assert np.isclose(cfg["clinical_imputer"]["age"], tr.age.median())
+    z = pre.transform(tr[step05.CLIN])
+    np.testing.assert_allclose(z.mean(0), 0, atol=1e-9)                                  # scaler fitted on train
+    sd = torch.load(out / "weights" / "lambda0_seed0.pt", weights_only=True)
+    assert sd["img_fc.weight"].shape == (1, 512) and sd["clin_fc.weight"].shape == (1, 6)
+    h = pd.read_csv(out / "history.csv")
+    assert h.clin_w_norm.notna().all()
+    # clinical head starts from a train LR (train prior, no class weight)
+    from sklearn.linear_model import LogisticRegression
+    lr0 = LogisticRegression(max_iter=5000).fit(pre.transform(tr[step05.CLIN]), tr.pCR.astype(int))
+    np.testing.assert_allclose(cfg["clin_init_coef"], lr0.coef_[0], rtol=1e-4, atol=1e-6)
+    assert cfg["clin_init"] == "lr" and cfg["clin_lr"] == 1e-3
+    m = step05.ResNet18Clin(9, 6, pretrained=False)
+    m.load_state_dict(sd)
+    assert m.img_fc.weight.abs().sum() > 0                          # the image branch did train from zero
+    p = pd.read_csv(out / "predictions.csv")
+    assert p.p_student.notna().all() and len(p) == 2 * 2 * 40
+
+
+def test_clinical_weights_learn():
+    """With the recipe lr 1e-4 alone the clinical weights barely move; with --clin-lr they learn a strong signal."""
+    torch.manual_seed(0)
+    n = 160
+    clin = torch.randn(n, 6)
+    y = (clin[:, 0] + 0.3 * torch.randn(n) > 0).float()
+    x = torch.rand(n, 9, 8, 8)
+    out = {}
+    for clin_lr in (1e-4, 1e-2):
+        torch.manual_seed(0)
+        m = step05.ResNet18Clin(9, 6, pretrained=False, dropout=0.5)
+        w0 = m.clin_fc.weight[0, 0].item()
+        rest = [q for k, q in m.named_parameters() if not k.startswith("clin_fc.")]
+        opt = torch.optim.AdamW([dict(params=rest, lr=1e-4), dict(params=m.clin_fc.parameters(), lr=clin_lr)])
+        for _ in range(20):
+            for i in range(0, n, 16):
+                loss = torch.nn.functional.binary_cross_entropy_with_logits(
+                    m(x[i:i + 16], clin[i:i + 16]).view(-1), y[i:i + 16])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+        out[clin_lr] = m.clin_fc.weight[0, 0].item() - w0
+    assert abs(out[1e-4]) < 0.05 and out[1e-2] > 20 * abs(out[1e-4])
+
+
+def test_clin_matches_step04():
+    spec = importlib.util.spec_from_file_location(
+        "step04", os.path.join(os.path.dirname(__file__), "..", "scripts", "04_train_teacher.py"))
+    s4 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(s4)
+    assert step05.CLIN == s4.CLIN
+
+
+def test_image_only_option_and_cbmscnn_guard(data):
+    _fake_masks(data)
+    out = run(data, "img", "--arch", "resnet18", "--recipe", "reg_short", "--roi-size", "8", "--masks",
+              str(data / "m"), "--reg-epochs", "1", "--resnet-weights", "none", "--lambdas", "0",
+              "--student-inputs", "image")
+    assert not (out / "clinical_preprocessor.joblib").exists()
+    assert json.loads((out / "config.json").read_text())["student_inputs"] == "image"
+    with pytest.raises(SystemExit, match="image only"):
+        run(data, "cb", "--student-inputs", "image_clinical")
 
 
 def test_resnet18_needs_recipe_and_masks(data):

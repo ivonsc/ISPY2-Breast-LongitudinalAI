@@ -11,9 +11,26 @@
 # criterion: ensemble val AUROC at the last epoch) and applied unchanged to every lambda and both teachers.
 # --arch cbmscnn keeps the original CBMS A1 recipe described below (early stopping on val AUROC).
 #
-# The student sees ONLY the T0 tensor (9 channels, the CBMS input built by 02c). The teacher's out-of-fold train
-# probabilities (step 04, `full/targets_train.csv`: clinical + T0 embedding + longitudinal FTV T0–T3) carry the
-# privileged information of T1–T3 into training. At test time the student needs T0 only.
+# Student inputs (--student-inputs; decided 2026-12-24 after the image-only ResNet18 grid, val only: r18_main
+# lambda = 0 0.577 ... 1 0.540 -> lambda 0; the full teacher leans on the clinical variables that an image-only
+# student never sees, so distillation asked it to imitate what it cannot infer):
+#   image_clinical (default) = MULTIMODAL student: everything available at the start of treatment. ResNet18 on the
+#       128-px T0 ROI -> 512-d embedding, concatenated with the 6 clinical variables of the cohort (step-04 CLIN:
+#       menopause imputed with the train mode, the others with the train median, then StandardScaler; fitted on
+#       TRAIN only, saved as clinical_preprocessor.joblib) -> one linear head on [embedding, clinical] (ResNet18Clin;
+#       recipe dropout, 0.5 in reg_short, on the image embedding only). Fixed a priori 2026-12-24, before any
+#       multimodal result (methods review): with the recipe lr 1e-4 and ~600 Adam steps the clinical weights could
+#       move by only ~0.05 from a random start, and once the image branch fits train their gradient vanishes, so the
+#       student would stay image-only in practice. Hence (--clin-init lr, default) clin_fc starts from the
+#       coefficients of a clinical LR fitted on TRAIN (same standardised inputs, L2 C=1, no class weights: train
+#       prior), img_fc.bias from its intercept and img_fc.weight from zero (logit = clinical LR before the first
+#       step; the image branch then adds to it), and clin_fc trains with its own learning rate --clin-lr 1e-3 (same cosine factor). lambda = 0 is intermediate fusion without teacher. The privileged information is now only
+#       T1–T3 (+ the teacher's T0 CBMS embedding); the matching control is the clinical_emb teacher (no T1–T3).
+#       The recipe (reg_short) was chosen with the image-only student and is applied unchanged (not re-tuned).
+#   image = the T0 tensor only (as before; kept for compatibility and as the ablation d0 of step 06).
+# The teacher's out-of-fold train probabilities (step 04, `full/targets_train.csv`: clinical + T0 embedding +
+# longitudinal FTV T0–T3) carry the privileged information of T1–T3 into training. At test time the student needs
+# T0 (+ the clinical variables) only. Seeds 0–9 by default (10-model ensemble per lambda, to stabilise it).
 #
 #   loss = (1 - lambda) * BCE(student_logit, pCR) + lambda * T^2 * BCE(sigmoid(student_logit / T), q_T)
 #   q_T  = sigmoid((logit(p_teacher) - log(n_neg / n_pos)) / T)     (T = --temperature, 1 by default: no softening)
@@ -68,7 +85,8 @@
 #     predictions.csv        pid, split (val, test), lam, seed, p_student            (per seed; no pCR column)
 #     predictions_ensemble.csv  pid, split, lam, p_student (mean over seeds)        (what step 06 evaluates)
 #     metrics_selected.csv   val metrics of the selected ensemble, incl. its Youden threshold (chosen on val)
-#     weights/lambda<l>_seed<s>.pt  state_dict of the best epoch; config.json
+#     weights/lambda<l>_seed<s>.pt  state_dict of the best epoch (resnet18: the last epoch); config.json
+#     clinical_preprocessor.joblib  only image_clinical: imputer + scaler fitted on train (reused by step 07)
 
 # %%
 import argparse
@@ -81,11 +99,16 @@ import random
 import sys
 import time
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import brier_score_loss, roc_auc_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 _spec05c = importlib.util.spec_from_file_location(
@@ -95,9 +118,11 @@ _spec05c.loader.exec_module(step05c)        # ROI windows, augmentation, recipes
 from ispy2pcr.data.transformations import train_tf, val_tf  # noqa: E402  (identical to CBMS transformations.py)
 from ispy2pcr.eval.metrics import bootstrap_ci, threshold_metrics, youden_threshold  # noqa: E402
 from ispy2pcr.models.mri_cnn_model import A1_MRI_CNN  # noqa: E402  (identical to CBMS mri_cnn_model.py)
+from ispy2pcr.models.resnet import ResNet18Clin  # noqa: E402
 
 LAMBDAS = [0.0, 0.25, 0.5, 0.75, 1.0]
-SEEDS = [0, 1, 2, 3, 4]
+SEEDS = list(range(10))     # 10 seeds (2026-12-24; image-only grid had 5)
+CLIN = ["age", "menopause", "tum_vol", "HR", "HER2", "TripleNeg"]     # = step-04 CLIN (checked in tests)
 TEACHER = "results/04_train_teacher/nested_cv"      # step 04 with C by inner CV on train (2026-12-24)
 P_CLIP = 1e-6       # keeps logit(p_teacher) finite
 
@@ -146,7 +171,7 @@ def load_data(args):
     if set(t.pid) != train_pids:
         raise SystemExit(f"teacher targets cover {len(t)} pids, the train split has {len(train_pids)}: "
                          f"{len(set(t.pid) - train_pids)} extra, {len(train_pids - set(t.pid))} missing")
-    df = coh[["pid", "split", "pCR"]].merge(t[["pid", "p_teacher"]], on="pid", how="left", validate="1:1")
+    df = coh[["pid", "split", "pCR"] + CLIN].merge(t[["pid", "p_teacher"]], on="pid", how="left", validate="1:1")
     index = pd.read_csv(os.path.join(args.tensors, "tensors_index.csv"))
     ok = index[(index.visit == "T0") & (index.status == "ok")]
     if args.t0_source:
@@ -163,6 +188,21 @@ def load_data(args):
     if missing:
         raise SystemExit(f"{len(missing)} cohort patients without an ok T0 tensor, e.g. {missing[:3]}")
     return df, tcfg, tpath
+
+
+def clinical_preprocessor():
+    """As the step-04 clinical pipeline: menopause -> train mode, others -> train median, then StandardScaler.
+    Transformer names 'clin' / 'num' as in step 04 (step 07 checks the fitted statistics with the same code)."""
+    def imp(strategy):
+        return SimpleImputer(strategy=strategy, keep_empty_features=True)
+    ct = ColumnTransformer([("clin", imp("most_frequent"), ["menopause"]),
+                            ("num", imp("median"), [c for c in CLIN if c != "menopause"])],
+                           verbose_feature_names_out=False)
+    return make_pipeline(ct, StandardScaler())
+
+
+def clinical_tensor(pre, df):
+    return torch.tensor(pre.transform(df[CLIN]), dtype=torch.float32)
 
 
 def load_tensors(paths):
@@ -212,9 +252,11 @@ def distill_loss(logit, y, p_teacher, lam, temperature=1.0):
 
 
 @torch.no_grad()
-def predict(model, x, device, batch_size=64):
+def predict(model, x, device, batch_size=64, clin=None):
+    """Probabilities; clin (N, n_clin) is passed to multimodal models (ResNet18Clin)."""
     model.eval()
-    out = [torch.sigmoid(model(x[i:i + batch_size].to(device))).view(-1).cpu()
+    out = [torch.sigmoid(model(x[i:i + batch_size].to(device)) if clin is None else
+                         model(x[i:i + batch_size].to(device), clin[i:i + batch_size].to(device))).view(-1).cpu()
            for i in range(0, len(x), batch_size)]
     return torch.cat(out).numpy() if out else np.zeros(0, np.float32)
 
@@ -283,10 +325,27 @@ def train_resnet(lam, seed, data, args, device):
     rc = step05c.RECIPES[args.recipe]
     epochs = args.base_epochs if rc["epochs"] is None else args.reg_epochs
     step05c.seed_all(seed)
-    x_tr, y_tr, pt_tr, x_val, y_val, win, offs = data
-    model = step05c.make_model("resnet18", x_tr.shape[1], args.resnet_weights == "imagenet", rc["dropout"]).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=rc["wd"])
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=args.lr * 0.01)
+    x_tr, y_tr, pt_tr, x_val, y_val, win, offs, c_tr, c_val = data
+    pretrained = args.resnet_weights == "imagenet"
+    if c_tr is None:
+        model = step05c.make_model("resnet18", x_tr.shape[1], pretrained, rc["dropout"]).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=rc["wd"])
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=args.lr * 0.01)
+    else:
+        model = ResNet18Clin(x_tr.shape[1], c_tr.shape[1], pretrained, rc["dropout"])
+        if args.clin_init == "lr":
+            with torch.no_grad():
+                model.clin_fc.weight.copy_(torch.tensor([args.clin_init_coef], dtype=torch.float32))
+                model.img_fc.bias.fill_(args.clin_init_intercept)
+                model.img_fc.weight.zero_()
+        model.to(device)
+        clin = list(model.clin_fc.parameters())
+        rest = [q for n, q in model.named_parameters() if not n.startswith("clin_fc.")]
+        opt = torch.optim.AdamW([dict(params=rest, lr=args.lr), dict(params=clin, lr=args.clin_lr)],
+                                weight_decay=rc["wd"])
+        # same cosine to 1 % as CosineAnnealingLR, applied as a factor to both groups
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda e: 0.01 + 0.99 * (1 + np.cos(np.pi * min(e, epochs) / epochs)) / 2)
     gen = torch.Generator().manual_seed(seed)
     y_lab = y_tr * (1 - rc["smoothing"]) + rc["smoothing"] / 2
     frozen, rows, y_np = step05c.frozen_modules(model), [], y_tr.numpy()
@@ -307,7 +366,7 @@ def train_resnet(lam, seed, data, args, device):
             if len(b) < 2:
                 continue
             xb = step05c.jitter_batch(win, offs, b, args.roi_size, rc["jitter"], rc["intensity"], False, gen)
-            logit = model(xb.to(device)).view(-1)
+            logit = (model(xb.to(device)) if c_tr is None else model(xb.to(device), c_tr[b].to(device))).view(-1)
             loss, bce, kd = distill_loss(logit, y_lab[b].to(device), pt_tr[b].to(device), lam, args.temperature)
             opt.zero_grad()
             loss.backward()
@@ -316,8 +375,9 @@ def train_resnet(lam, seed, data, args, device):
                 tot[k] += v.item() * len(b)
         lr_now = opt.param_groups[0]["lr"]
         sched.step()
-        p_val, p_tr = predict(model, x_val, device), predict(model, x_tr, device)
-        rows.append(dict(lam=lam, seed=seed, epoch=epoch, lr=lr_now, frozen=freeze,
+        p_val, p_tr = predict(model, x_val, device, clin=c_val), predict(model, x_tr, device, clin=c_tr)
+        extra = {} if c_tr is None else dict(clin_w_norm=float(model.clin_fc.weight.norm()))
+        rows.append(dict(lam=lam, seed=seed, epoch=epoch, lr=lr_now, frozen=freeze, **extra,
                          **{f"train_{k}": v / len(y_tr) for k, v in tot.items()},
                          train_eval_bce=bce_np(y_np, p_tr), train_auroc=roc_auc_score(y_np, p_tr),
                          train_p_sd=float(np.std(p_tr)), val_bce=bce_np(y_val, p_val),
@@ -377,6 +437,14 @@ def main(argv=None):
     ap.add_argument("--arch", choices=["resnet18", "cbmscnn"], default="resnet18",
                     help="student: ResNet18 on the tumour ROI (default) or the CBMS A1 CNN")
     ap.add_argument("--recipe", choices=list(step05c.RECIPES), help="05c recipe of the ResNet18 student (required)")
+    ap.add_argument("--student-inputs", choices=["image_clinical", "image"], default=None,
+                    help="image_clinical: ResNet18 ROI embedding + 6 clinical variables (default for resnet18, "
+                         "2026-12-24); "
+                         "image: T0 tensor only (previous student, ablation d0 of step 06)")
+    ap.add_argument("--clin-init", choices=["lr", "random"], default="lr",
+                    help="lr: clinical head weights start from a clinical LR fitted on train (fixed a priori)")
+    ap.add_argument("--clin-lr", type=float, default=1e-3,
+                    help="learning rate of the clinical weights of the multimodal head (fixed a priori)")
     ap.add_argument("--roi-size", type=int, default=128)
     ap.add_argument("--masks", help="02d folder (masks_index.csv) for the ROI centres (resnet18)")
     ap.add_argument("--reg-epochs", type=int, default=12, help="epochs of the reg_* recipes (as 05c)")
@@ -404,6 +472,8 @@ def main(argv=None):
         raise SystemExit("--lambdas must be distinct values in [0, 1]")
     if args.init == "cbms" and not args.weights:
         raise SystemExit("--init cbms needs --weights")
+    if args.student_inputs is None:
+        args.student_inputs = "image_clinical" if args.arch == "resnet18" else "image"
     if args.arch == "resnet18":
         if not args.recipe or not args.masks:
             raise SystemExit("--arch resnet18 needs --recipe and --masks (02d)")
@@ -411,8 +481,11 @@ def main(argv=None):
             raise SystemExit("--init cbms / --reference-weights are for --arch cbmscnn only")
         if args.batch_size is None:
             args.batch_size = 16          # as 05c
-    elif args.batch_size is None:
-        args.batch_size = 8
+    else:
+        if args.student_inputs != "image":
+            raise SystemExit("--arch cbmscnn is image only: use --student-inputs image")
+        if args.batch_size is None:
+            args.batch_size = 8
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.allow_tf32 = False
@@ -443,7 +516,21 @@ def main(argv=None):
         del X_tr
     else:
         x_tr, x_val, x_te = (load_tensors(d.path) for d in (train, val, test))
-    print(f"student inputs {tuple(x_tr.shape[1:])} ({args.arch}); train pCR rate {train.pCR.mean():.3f}; p_teacher mean raw "
+    pre, c_tr, c_val, c_te = None, None, None, None
+    if args.student_inputs == "image_clinical":
+        pre = clinical_preprocessor().fit(train[CLIN])          # train only
+        c_tr, c_val, c_te = (clinical_tensor(pre, d) for d in (train, val, test))
+        joblib.dump(pre, os.path.join(out, "clinical_preprocessor.joblib"))
+        from sklearn.linear_model import LogisticRegression
+        lr0 = LogisticRegression(max_iter=5000).fit(c_tr.numpy(), train.pCR.astype(int))     # train only, train prior
+        args.clin_init_coef = [float(v) for v in lr0.coef_[0]]
+        args.clin_init_intercept = float(lr0.intercept_[0])
+        print("clinical head init (LR on train, standardised): " + ", ".join(
+            f"{k} {v:+.3f}" for k, v in zip(CLIN, args.clin_init_coef)) + f", intercept {args.clin_init_intercept:+.3f}")
+        miss = pd.concat([train, val, test])[CLIN].isna().sum()
+        print("clinical inputs (imputed with train mode / median, standardised on train): missing per variable "
+              + ", ".join(f"{k} {v}" for k, v in miss.items()))
+    print(f"student inputs {tuple(x_tr.shape[1:])} + {0 if c_tr is None else c_tr.shape[1]} clinical ({args.arch}); train pCR rate {train.pCR.mean():.3f}; p_teacher mean raw "
           f"{train.p_teacher_raw.mean():.3f} -> used {train.p_teacher.mean():.3f} (SD {train.p_teacher.std():.3f}, "
           f"--teacher-prior {args.teacher_prior})")
     if abs(train.p_teacher.mean() - train.pCR.mean()) > 0.05:
@@ -462,7 +549,7 @@ def main(argv=None):
     data = (x_tr, torch.tensor(train.pCR.to_numpy(np.float32)), torch.tensor(train.p_teacher.to_numpy(np.float32)),
             x_val, y_val.to_numpy())
     if args.arch == "resnet18":
-        data = data + (win, offs)
+        data = data + (win, offs, c_tr, c_val)
 
     cfg = dict(vars(args), device_used=str(device), torch=torch.__version__,
                n=dict(train=len(train), val=len(val), test=len(test)), teacher_targets=tpath,
@@ -477,10 +564,24 @@ def main(argv=None):
         import torchvision
         cfg["torchvision"] = torchvision.__version__
         cfg["recipe_params"] = step05c.RECIPES[args.recipe]
+        if pre is not None:
+            ct = pre[0]
+            cfg["clinical_columns"] = CLIN
+            cfg["clinical_imputer"] = dict(zip(["menopause"] + ct.transformers_[1][2],
+                                               [float(v) for v in np.r_[ct.named_transformers_["clin"].statistics_,
+                                                                        ct.named_transformers_["num"].statistics_]]))
+            cfg["clinical_scaler"] = dict(mean=pre[1].mean_.tolist(), scale=pre[1].scale_.tolist())
+            cfg["clinical_head_note"] = ("logit = img_fc(dropout(z)) + clin_fc(clinical); dropout on the image "
+                                         "embedding only; clin_fc lr = clin_lr, rest lr = lr, same cosine factor")
+            cfg["md5"]["clinical_preprocessor"] = md5(os.path.join(out, "clinical_preprocessor.joblib"))
+            import sklearn
+            cfg["sklearn"] = sklearn.__version__
+        cfg["recipe_selected_with"] = "image-only student, lambda = 0, val (05c diag5)"
         cfg["md5"]["masks_index"] = md5(os.path.join(args.masks, "masks_index.csv"))
         cfg["md5"]["recipes_script"] = md5(_spec05c.origin)
         cfg["runs_columns_note"] = ("resnet18: fixed schedule, runs.csv best_epoch / best_val_auroc = LAST epoch; "
                                     "history train_bce = label term against the (smoothed) recipe labels, "
+                                    "lr = backbone / image group (multimodal clin_fc: clin_lr x same factor), "
                                     "train_eval_bce = BCE against the true labels")
     if cfg["teacher_index_md5"] and cfg["teacher_index_md5"] != cfg["md5"]["index"]:
         print("WARNING: tensors_index.csv differs from the one the teacher run read (md5)")
@@ -496,9 +597,9 @@ def main(argv=None):
             hist += rows
             runs.append(dict(lam=lam, seed=seed, best_epoch=ep, best_val_auroc=auc, epochs_run=len(rows)))
             torch.save(model.state_dict(), os.path.join(out, "weights", f"lambda{lam:g}_seed{seed}.pt"))
-            for d, x in (("val", x_val), ("test", x_te)):
+            for d, x, c in (("val", x_val, c_val), ("test", x_te, c_te)):
                 part = (val if d == "val" else test)[["pid", "split"]]
-                preds.append(part.assign(lam=lam, seed=seed, p_student=predict(model, x, device)))
+                preds.append(part.assign(lam=lam, seed=seed, p_student=predict(model, x, device, clin=c)))
             print(f"lambda {lam:g} seed {seed}: best epoch {ep} / {len(rows)}, val AUROC {auc:.3f} "
                   f"({time.time() - t0:.0f} s)", flush=True)
             pd.DataFrame(hist).to_csv(os.path.join(out, "history.csv"), index=False)     # partial progress

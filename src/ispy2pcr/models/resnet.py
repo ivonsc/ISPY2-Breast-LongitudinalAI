@@ -28,3 +28,26 @@ class ResNet18In(nn.Module):
 
     def forward(self, x):
         return self.net((x - GRAY_MEAN) / GRAY_STD)
+
+
+class ResNet18Clin(nn.Module):
+    """Multimodal student: logit = img_fc(dropout(z)) + clin_fc(clin), z = 512-d global-average-pooled ResNet18In
+    embedding (fc removed). Equivalent to one linear head on the concatenation [z, clin], split in two layers so that
+    the clinical weights can get their own learning rate (with the backbone lr 1e-4 and ~600 Adam steps they could
+    move by only ~0.05). Dropout acts on the image embedding only (not on the 6 clinical inputs). `net` is kept as the
+    attribute name so that the 05c frozen_modules() applies unchanged."""
+
+    def __init__(self, in_ch=9, n_clin=6, pretrained=True, dropout=0.0):
+        super().__init__()
+        enc = ResNet18In(in_ch, pretrained=pretrained, dropout=0.0)
+        n_feat = enc.net.fc.in_features
+        enc.net.fc = nn.Identity()
+        self.net = enc.net
+        self.n_clin = n_clin
+        self.drop = nn.Dropout(dropout)
+        self.img_fc = nn.Linear(n_feat, 1)
+        self.clin_fc = nn.Linear(n_clin, 1, bias=False)
+
+    def forward(self, x, clin):
+        z = self.net((x - GRAY_MEAN) / GRAY_STD)
+        return self.img_fc(self.drop(z)) + self.clin_fc(clin.to(z.dtype))

@@ -1,11 +1,14 @@
 #!/bin/bash
-# Step 05 (distilled student) on rdlab, gpu partition, node808. Student = ResNet18 (ImageNet) on the 128-px tumour
-# ROI, fixed schedule of the 05c recipe RECIPE (default reg_short, chosen in diag5); lambda 0 .25 .5 .75 1 x seeds 0-4 = 25 models.
+# Step 05 (distilled student) on rdlab, gpu partition, node808. Student = multimodal (STUDENT_INPUTS=image_clinical,
+# default since 2026-12-24): ResNet18 (ImageNet) on the 128-px T0 tumour ROI + the 6 clinical variables concatenated
+# before the head; fixed schedule of the 05c recipe RECIPE (default reg_short, chosen in diag5);
+# lambda 0 .25 .5 .75 1 x seeds 0-9 = 50 models.
 # Launch from the repository root, once per teacher:
 #     mkdir -p slurm/logs
-#     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05_train_student.sbatch                  # main
-#     TEACHER_FS=clinical_emb RUN_NAME=ctrl_clinical_emb DATA_ROOT=... sbatch slurm/05_train_student.sbatch
-# Optional: RUN_NAME (default main; an existing run folder is refused), TEACHER_FS (default full), SEED (bootstrap,
+#     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05_train_student.sbatch                  # main (mm_main)
+#     TEACHER_FS=clinical_emb RUN_NAME=mm_ctrl DATA_ROOT=... sbatch slurm/05_train_student.sbatch
+# Image-only student (ablation d0 of step 06; e.g. the existing r18_main run): STUDENT_INPUTS=image.
+# Optional: RUN_NAME (default mm_main; an existing run folder is refused), TEACHER_FS (default full), SEED (bootstrap,
 # default 0), TEACHER (step-04 run folder, default results/04_train_teacher/nested_cv), COHORT, TENSORS,
 # MASKS (02d, default $DATA_ROOT/t0_masks), EXTRA (e.g. "--lambdas 0 0.5 --seeds 0 1").
 # The conda python is called directly.
@@ -15,7 +18,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24G
-#SBATCH --time=06:00:00
+#SBATCH --time=12:00:00
 #SBATCH --output=slurm/logs/%x_%j.out
 #SBATCH --error=slurm/logs/%x_%j.err
 
@@ -27,6 +30,7 @@ RECIPE=${RECIPE:-reg_short}     # chosen 2026-12-24 by 05c diag5 (lambda = 0, va
 COHORT=${COHORT:-results/cohort/default/cohort.csv}
 TEACHER=${TEACHER:-results/04_train_teacher/nested_cv}
 TEACHER_FS=${TEACHER_FS:-full}
+STUDENT_INPUTS=${STUDENT_INPUTS:-image_clinical}
 TENSORS=${TENSORS:-$DATA_ROOT/tensors}
 MASKS=${MASKS:-$DATA_ROOT/t0_masks}
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
@@ -41,6 +45,6 @@ for f in "$COHORT" "$TEACHER/config.json" "$TEACHER/$TEACHER_FS/targets_train.cs
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 "$PY" scripts/05_train_student.py --cohort "$COHORT" --tensors "$TENSORS" --teacher "$TEACHER" \
-    --teacher-feature-set "$TEACHER_FS" --arch resnet18 --recipe "$RECIPE" --roi-size 128 --masks "$MASKS" \
-    --device cuda --run-name "${RUN_NAME:-main}" --seed "${SEED:-0}" ${EXTRA:-}
+    --teacher-feature-set "$TEACHER_FS" --arch resnet18 --student-inputs "$STUDENT_INPUTS" --recipe "$RECIPE" --roi-size 128 --masks "$MASKS" \
+    --device cuda --run-name "${RUN_NAME:-mm_main}" --seed "${SEED:-0}" ${EXTRA:-}
 echo "Done $(date)"
