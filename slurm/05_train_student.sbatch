@@ -1,10 +1,10 @@
 #!/bin/bash
 # Step 05 (distilled student) on rdlab, gpu partition, node808. Student = ResNet18 (ImageNet) on the 128-px tumour
-# ROI, fixed schedule of the 05c recipe RECIPE (required); lambda 0 .25 .5 .75 1 x seeds 0-4 = 25 models.
+# ROI, fixed schedule of the 05c recipe RECIPE (default reg_short, chosen in diag5); lambda 0 .25 .5 .75 1 x seeds 0-4 = 25 models.
 # Launch from the repository root, once per teacher:
 #     mkdir -p slurm/logs
-#     RECIPE=<recipe> DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05_train_student.sbatch                  # main
-#     RECIPE=<recipe> TEACHER_FS=clinical_emb RUN_NAME=ctrl_clinical_emb DATA_ROOT=... sbatch slurm/05_train_student.sbatch
+#     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05_train_student.sbatch                  # main
+#     TEACHER_FS=clinical_emb RUN_NAME=ctrl_clinical_emb DATA_ROOT=... sbatch slurm/05_train_student.sbatch
 # Optional: RUN_NAME (default main; an existing run folder is refused), TEACHER_FS (default full), SEED (bootstrap,
 # default 0), TEACHER (step-04 run folder, default results/04_train_teacher/nested_cv), COHORT, TENSORS,
 # MASKS (02d, default $DATA_ROOT/t0_masks), EXTRA (e.g. "--lambdas 0 0.5 --seeds 0 1").
@@ -23,7 +23,7 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 PY=~/miniforge3/envs/ispy2pcr/bin/python
 : "${DATA_ROOT:?set DATA_ROOT (folder with tensors/ and t0_masks/)}"
-: "${RECIPE:?set RECIPE (05c recipe chosen with lambda = 0 on val: base, reg_short, reg_strong, reg_freeze, reg_smooth)}"
+RECIPE=${RECIPE:-reg_short}     # chosen 2026-12-24 by 05c diag5 (lambda = 0, val, ensemble AUROC at the last epoch)
 COHORT=${COHORT:-results/cohort/default/cohort.csv}
 TEACHER=${TEACHER:-results/04_train_teacher/nested_cv}
 TEACHER_FS=${TEACHER_FS:-full}
