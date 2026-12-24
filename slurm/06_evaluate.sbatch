@@ -6,7 +6,8 @@
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/06_evaluate.sbatch
 # Optional: RUN_NAME (default final), SEED (bootstrap, default 0), COHORT, TEACHER, STUDENT, CONTROL, TENSORS,
 # WEIGHTS, CBMS_EMB (space-separated CBMS mri_embeddings_{val,test}.csv to check the CBMS CNN probabilities; optional;
-# never df_img_*.csv, which come from the SSL model),
+# never df_img_*.csv, which come from the SSL model; default $DATA_ROOT/cbms/mri_embeddings_{val,test}.csv if present),
+# EXPECT_CBMS (expected CBMS CNN val AUROC, default 0.5592),
 # REASON (text for --additional-run-reason: a second run under 06_evaluate is refused without it), EXTRA.
 # The conda environment is not activated: its python is called directly.
 #SBATCH --job-name=06_evaluate
@@ -34,8 +35,10 @@ for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$STUDENT/predi
          "$CONTROL/config.json" "$CONTROL/predictions_ensemble.csv" "$WEIGHTS"; do
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
-CHECK=()
-[ -n "${CBMS_EMB:-}" ] && CHECK=(--cbms-emb-csv $CBMS_EMB)
+# Copies (never the CBMS_DIR originals) of CBMS mri_embeddings_{val,test}.csv: used by default when present.
+CBMS_EMB=${CBMS_EMB:-$(ls "$DATA_ROOT"/cbms/mri_embeddings_val.csv "$DATA_ROOT"/cbms/mri_embeddings_test.csv 2>/dev/null | tr '\n' ' ')}
+CHECK=(--expected-cbms-val-auroc "${EXPECT_CBMS:-0.5592}")      # (c) = published CNN, checked on val before test
+[ -n "${CBMS_EMB// /}" ] && CHECK+=(--cbms-emb-csv $CBMS_EMB) || echo "WARNING: no CBMS embedding CSVs: only the val AUROC check of (c)"
 [ -n "${REASON:-}" ] && CHECK+=(--additional-run-reason "$REASON")
 "$PY" scripts/06_evaluate.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" \
     --tensors "$TENSORS" --weights "$WEIGHTS" --device cpu --run-name "${RUN_NAME:-final}" --seed "${SEED:-0}" \

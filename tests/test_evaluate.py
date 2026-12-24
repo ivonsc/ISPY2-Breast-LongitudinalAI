@@ -42,12 +42,13 @@ def make_fake(root, n_val=60, n_test=60, seed=0):
         tr = pd.DataFrame(dict(pid=train.pid, split="train", fold=[0, 1], p_teacher=[.3, .6], complete_visits=True))
         pd.concat([tr, p]).to_csv(t / fs / "predictions.csv", index=False)
         tr[["pid", "fold", "p_teacher"]].to_csv(t / fs / "targets_train.csv", index=False)
-    (t / "config.json").write_text(json.dumps(dict(feature_sets={
-        fs: dict(selected_C=0.1, oof_fold_C=[0.1] * 5) for fs in ("clinical", "clinical_emb", "full")})))
     tens = root / "tens"
     tens.mkdir()
     pd.DataFrame(dict(pid=pid + train.pid.tolist(), visit="T0", source="breastdcedl", status="ok")).to_csv(
         tens / "tensors_index.csv", index=False)
+    (t / "config.json").write_text(json.dumps(dict(feature_sets={
+        fs: dict(selected_C=0.1, oof_fold_C=[0.1] * 5) for fs in ("clinical", "clinical_emb", "full")},
+        md5=dict(cohort=step06.md5(root / "cohort.csv"), index=step06.md5(tens / "tensors_index.csv")))))
     settings = dict(init="scratch", seeds=[0, 1], lambdas=[0, .25, .5], temperature=1.0, teacher_prior="shift",
                     lr=1e-4, batch_size=8, max_epochs=60, patience=5, lr_patience=10, min_delta=1e-4,
                     t0_source="breastdcedl")
@@ -130,7 +131,7 @@ def test_nothing_is_chosen_on_test(data):
     t = coh.split == "test"
     coh.loc[t, "pCR"] = 1 - coh.loc[t, "pCR"]
     coh.to_csv(data / "cohort.csv", index=False)
-    for d in ("student", "control"):                                # as if step 05 had read this cohort
+    for d in ("student", "control", "teacher"):                     # as if steps 04 / 05 had read this cohort
         c = json.loads((data / d / "config.json").read_text())
         c["md5"]["cohort"] = step06.md5(data / "cohort.csv")
         (data / d / "config.json").write_text(json.dumps(c))
@@ -241,3 +242,17 @@ def test_cnn_check_against_cbms_embeddings(data):
     out = run(data, "chk", "--cbms-emb-csv", str(data / "mri_embeddings_val.csv"))
     c = pd.read_csv(out / "cnn_check.csv")
     assert c.n.iloc[0] == 60 and c.max_abs_diff.iloc[0] < 1e-5
+
+
+def test_cbms_val_auroc_guard_writes_nothing(data):
+    with pytest.raises(SystemExit, match="published CNN"):
+        run(data, "g", "--expected-cbms-val-auroc", "0.01")
+    assert not (data / "res" / "06_evaluate" / "g").exists()
+
+
+def test_teacher_cohort_mismatch_refused(data):
+    t = json.loads((data / "teacher" / "config.json").read_text())
+    t["md5"]["cohort"] = "x"
+    (data / "teacher" / "config.json").write_text(json.dumps(t))
+    with pytest.raises(SystemExit, match="step-04 run"):
+        run(data, "h")

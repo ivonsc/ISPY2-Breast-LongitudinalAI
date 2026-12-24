@@ -264,11 +264,13 @@ def build_predictions(coh, teacher, student, control, cnn, y_val):
     return P, fits
 
 
-def evaluate(P, coh, args):
+def evaluate(P, coh, args, models=None):
+    """Metrics on the `test` rows with thresholds from the `val` rows (step 07 passes I-SPY1 as `test`)."""
+    models = MODELS if models is None else models
     val, test = (coh.split == "val").to_numpy(), (coh.split == "test").to_numpy()
     y = coh.pCR.astype(int).to_numpy()
     rows, cal, sub = [], [], []
-    for mid, name, fit, desc in MODELS:
+    for mid, name, fit, desc in models:
         p = P[name].to_numpy()
         thr = youden_threshold(y[val], p[val])
         yt, pt = y[test], p[test]
@@ -291,9 +293,9 @@ def evaluate(P, coh, args):
                             auroc=roc_auc_score(ys, ps) if both else np.nan, auroc_ci_low=lo_s, auroc_ci_high=hi_s,
                             brier=brier_score_loss(ys, ps) if len(ys) else np.nan,
                             **(threshold_metrics(ys, ps, thr) if len(ys) else {})))
-    names = {m[0]: m[1] for m in MODELS}
+    names = {m[0]: m[1] for m in models}
     comp = []
-    for a, b in COMPARISONS:
+    for a, b in [c for c in COMPARISONS if c[0] in names and c[1] in names]:
         pa, pb = P[names[a]].to_numpy()[test], P[names[b]].to_numpy()[test]
         auc_a, auc_b, pval = delong_test(y[test], pa, pb)
         lo, hi = bootstrap_diff_ci(y[test], pa, pb, n_boot=args.n_boot, seed=args.seed)
@@ -315,6 +317,9 @@ def main(argv=None):
     ap.add_argument("--cbms-emb-csv", nargs="*", default=[],
                     help="optional CBMS mri_embeddings_{val,test}.csv: check our CBMS CNN probabilities against the "
                          "published head applied to them (never df_img_*.csv: SSL model)")
+    ap.add_argument("--expected-cbms-val-auroc", type=float, default=None,
+                    help="stop (before any test metric) if the CBMS CNN val AUROC differs by > 0.002 (rdlab: 0.5592)")
+    ap.add_argument("--l0-tol", type=float, default=1e-4, help="warning tolerance, main vs control at lambda = 0")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--calibration-bins", type=int, default=5)
     ap.add_argument("--device", default="cpu")
@@ -350,7 +355,18 @@ def main(argv=None):
     diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
     diff += [f"md5 {k}" for k in SAME_MD5 if scfg["md5"].get(k) != ccfg["md5"].get(k)]
     if diff:
-        raise SystemExit(f"main and control students differ in more than the teacher: {diff or ['tensors index']}")
+        raise SystemExit(f"main and control students differ in more than the teacher: {diff}")
+    t_md5 = tcfg.get("md5", {})
+    if t_md5.get("cohort") != cohort_md5:
+        raise SystemExit(f"--cohort is not the cohort the step-04 run {args.teacher} was fitted with (md5)")
+    if t_md5.get("index") and t_md5["index"] != scfg["md5"].get("index"):
+        print("WARNING: tensors_index.csv changed between step 04 and step 05 (md5; e.g. 00c retries): rows a, b, g "
+              "and p_clin use the step-04 index, the students the step-05 one")
+    l0 = (student["l0"] - control["l0"].reindex(student["l0"].index)).abs().max()
+    print(f"lambda = 0 ensembles of main vs control (teacher unused, should match): max |diff| {l0:.2e}")
+    if not l0 <= args.l0_tol:
+        print(f"WARNING: main and control differ at lambda = 0 by more than {args.l0_tol:g}: not only the teacher "
+              "differs between the runs (or GPU non-determinism)")
     index_path = os.path.join(args.tensors, "tensors_index.csv")
     if md5(index_path) != scfg["md5"].get("index"):
         raise SystemExit(f"{index_path} is not the index the students were trained with (md5)")
@@ -363,23 +379,27 @@ def main(argv=None):
         raise SystemExit(f"{len(missing)} val/test patients without an ok T0 row in the index, e.g. {missing[:3]}")
     if float(scfg["selected_lambda"]) == 0:
         print("WARNING: the selected lambda is 0: (d) equals (e), their comparison is empty (DeLong p = 1)")
+    if float(ccfg["selected_lambda"]) == 0:
+        print("WARNING: the control's selected lambda is 0: (f) equals (e)")
     cnn = cbms_cnn_probs(args.weights, args.tensors, coh.pid.tolist(), step03.resolve_device(args.device))
+    # (c) must be the published CNN: checked on val (and on the CBMS CSVs) BEFORE any test metric
+    cnn_val_auroc = roc_auc_score(y_val, cnn[coh.pid[coh.split == "val"]].to_numpy())
+    print(f"CBMS CNN val AUROC on these tensors: {cnn_val_auroc:.4f} (published 0.5592)")
+    if args.expected_cbms_val_auroc is not None and abs(cnn_val_auroc - args.expected_cbms_val_auroc) > 0.002:
+        raise SystemExit(f"CBMS CNN val AUROC {cnn_val_auroc:.4f} != expected {args.expected_cbms_val_auroc}: (c) "
+                         "would not be the published CNN; nothing written")
+    chk = None
+    if args.cbms_emb_csv:
+        chk = check_cbms(cnn, args.cbms_emb_csv, args.weights)
+        print("CBMS CNN probabilities vs CBMS CSVs:\n" + chk.to_string(index=False))
+        if (chk.max_abs_diff > 1e-3).any() or chk.n.eq(0).any():
+            raise SystemExit("our CBMS CNN probabilities do not match the CBMS CSVs: nothing written")
     P, fits = build_predictions(coh, teacher, student, control, cnn, y_val)
     main_t, comp, sub, cal = evaluate(P, coh, args)
 
-    os.makedirs(out)
-    main_t.to_csv(os.path.join(out, "main_table.csv"), index=False)
-    comp.to_csv(os.path.join(out, "comparisons.csv"), index=False)
-    sub.to_csv(os.path.join(out, "subtypes.csv"), index=False)
-    cal.to_csv(os.path.join(out, "calibration.csv"), index=False)
-    pd.concat([coh[["pid", "split", "subtype", "pCR"]], P.reset_index(drop=True)], axis=1).to_csv(
-        os.path.join(out, "predictions.csv"), index=False)
-    if args.cbms_emb_csv:
-        chk = check_cbms(cnn, args.cbms_emb_csv, args.weights)
-        chk.to_csv(os.path.join(out, "cnn_check.csv"), index=False)
-        print("CBMS CNN probabilities vs CBMS CSVs:\n" + chk.to_string(index=False))
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
-               test=int((coh.split == "test").sum())),
+               test=int((coh.split == "test").sum())), cbms_cnn_val_auroc=cnn_val_auroc,
+               lambda0_main_vs_control_max_abs_diff=float(l0),
                student_selected_lambda=scfg["selected_lambda"], control_selected_lambda=ccfg["selected_lambda"],
                student_arch=scfg.get("arch", "cbmscnn"), student_recipe=scfg.get("recipe"),
                student_roi_size=scfg.get("roi_size"),
@@ -390,6 +410,15 @@ def main(argv=None):
                       for fs in ("clinical", "clinical_emb", "full")},
                    student=md5(os.path.join(args.student, "predictions_ensemble.csv")),
                    control=md5(os.path.join(args.control, "predictions_ensemble.csv"))))
+    os.makedirs(out)
+    main_t.to_csv(os.path.join(out, "main_table.csv"), index=False)
+    comp.to_csv(os.path.join(out, "comparisons.csv"), index=False)
+    sub.to_csv(os.path.join(out, "subtypes.csv"), index=False)
+    cal.to_csv(os.path.join(out, "calibration.csv"), index=False)
+    pd.concat([coh[["pid", "split", "subtype", "pCR"]], P.reset_index(drop=True)], axis=1).to_csv(
+        os.path.join(out, "predictions.csv"), index=False)
+    if chk is not None:
+        chk.to_csv(os.path.join(out, "cnn_check.csv"), index=False)
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
 
