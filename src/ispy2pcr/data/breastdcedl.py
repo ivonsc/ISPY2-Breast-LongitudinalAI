@@ -10,13 +10,15 @@ import re
 import nibabel as nib
 import numpy as np
 
-CROP_RE = re.compile(r"^(?P<pid>.+)_spy[12]_vis1_(?:dce_aqc_(?P<phase>\d+)|(?P<mask>mask))\.nii\.gz$")
+CROP_RE = re.compile(r"^(?P<pid>.+)_(?P<tag>spy[12])_vis1_(?:dce_aqc_(?P<phase>\d+)|(?P<mask>mask))\.nii\.gz$")
 # _spy1_ / _spy2_: the I-SPY1 crop (BreastDCEDL_spy1); the CBMS copy also names its I-SPY1 files ISPY1_<id>_spy2_...
 
 
-def index_crop(root):
-    """pid -> dict(dce={phase: path}, mask=path), searching `root` recursively (Zenodo and CBMS layouts)."""
-    crop = {}
+def index_crop(root, dataset=None):
+    """pid -> dict(dce={phase: path}, mask=path), searching `root` recursively (Zenodo and CBMS layouts).
+    A file found twice is an error, except when `dataset` (spy1 / spy2) is given and exactly one of the two copies
+    carries that tag: that one is kept (the I-SPY2 crop also holds I-SPY1 images named ISPY1_<id>_spy2_...)."""
+    crop, tags = {}, {}
     for folder, _, files in os.walk(root):
         for f in files:
             m = CROP_RE.match(f)
@@ -24,9 +26,15 @@ def index_crop(root):
                 continue
             e = crop.setdefault(m["pid"], dict(dce={}, mask=None))
             path = os.path.join(folder, f)
+            key = (m["pid"], "mask" if m["mask"] else int(m["phase"]))
             old = e["mask"] if m["mask"] else e["dce"].get(int(m["phase"]))
             if old:
-                raise ValueError(f"duplicated crop file: {old} and {path}")
+                if dataset and (tags[key] == dataset) != (m["tag"] == dataset):
+                    if tags[key] == dataset:
+                        continue                    # keep the copy with the dataset's own tag
+                else:
+                    raise ValueError(f"duplicated crop file: {old} and {path}")
+            tags[key] = m["tag"]
             if m["mask"]:
                 e["mask"] = path
             else:

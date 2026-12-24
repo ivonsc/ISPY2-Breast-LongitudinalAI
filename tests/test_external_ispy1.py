@@ -133,6 +133,7 @@ def setup(tmp_path):
 
 
 def run07(root, common, name="final", *extra):
+    common = [c for c in common if c not in ("--n-boot", "50")]          # taken from the step-06 run
     step07.main(common + ["--eval06", str(root / "res" / "06_evaluate" / "final"), "--tensors", str(root / "t1"),
                           "--masks", str(root / "m1"), "--ispy2-tensors", str(root / "t2"),
                           "--ispy2-masks", str(root / "m2"), "--run-name", name, *extra])
@@ -195,3 +196,22 @@ def test_crop_names_spy1(tmp_path):
         (tmp_path / f).write_bytes(b"")
     c = index_crop(tmp_path)
     assert set(c) == {"ISPY1_1001", "ISPY1_1002", "ISPY2-1"} and c["ISPY1_1001"]["mask"] and 0 in c["ISPY1_1001"]["dce"]
+
+
+def test_crop_duplicate_prefers_dataset_tag(tmp_path):
+    from ispy2pcr.data.breastdcedl import index_crop
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "ISPY1_1_spy2_vis1_dce_aqc_0.nii.gz").write_bytes(b"")
+    (tmp_path / "b" / "ISPY1_1_spy1_vis1_dce_aqc_0.nii.gz").write_bytes(b"")
+    assert "/b/" in index_crop(tmp_path, dataset="spy1")["ISPY1_1"]["dce"][0]
+    with pytest.raises(ValueError, match="duplicated"):
+        index_crop(tmp_path)
+
+
+def test_seed_must_match_step06(setup):
+    root, common = setup
+    with pytest.raises(SystemExit, match="differs from the step-06 run"):
+        step07.main([*[c for c in common if c not in ("--n-boot", "50")], "--n-boot", "10",
+                     "--eval06", str(root / "res" / "06_evaluate" / "final"), "--tensors", str(root / "t1"),
+                     "--masks", str(root / "m1"), "--ispy2-tensors", str(root / "t2"), "--ispy2-masks", str(root / "m2")])

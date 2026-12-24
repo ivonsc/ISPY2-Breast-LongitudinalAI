@@ -84,7 +84,7 @@ def main(argv=None):
     pids = sorted(set(t0.pid) & set(meta.index))
     if args.pids:
         pids = [p for p in pids if p in set(args.pids)]
-    crop = index_crop(args.crop)
+    crop = index_crop(args.crop, dataset=args.dataset)
     os.makedirs(args.out, exist_ok=True)
     run_dir = os.path.join(args.results, "02d_t0_masks", args.run_name)
     os.makedirs(run_dir, exist_ok=True)
