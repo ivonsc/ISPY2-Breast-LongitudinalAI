@@ -6,7 +6,9 @@
 #   CBMS CNN                                    published weights.pt on the whole 256-px T0 tensor (CBMS trained on
 #                                               I-SPY2/ACRIN only: A1 filters "ISPY2|ACRIN", no I-SPY1 pid in train)
 #   students (selected lambda, lambda = 0,      step-05 weights (weights/lambda<l>_seed<s>.pt), seed ensemble, ResNet18
-#   control)                                    on the 128-px T0 ROI centred on the I-SPY1 mask (02d --dataset spy1)
+#   control, image-only)                        on the 128-px T0 ROI centred on the I-SPY1 mask (02d --dataset spy1);
+#                                               multimodal students (d-f) also take the clinical vector through their
+#                                               own clinical_preprocessor.joblib (imputer + scaler fitted on I-SPY2 train)
 #   CBMS T0 embedding of (b)                    computed here with the frozen CBMS CNN (as step 03)
 #   Youden thresholds, late-fusion alpha,       from the I-SPY2 val rows of the step-06 run (predictions.csv, config)
 #   val-fitted 2nd-level LRs                    refitted on those I-SPY2 val rows (deterministic, as in step 06)
@@ -14,10 +16,11 @@
 # Main fusion: parameter-free mean of logits (decided 2026-12-24); val-fitted fusion = sensitivity ("fitted on val").
 # Clinical variables: I-SPY1 has no menopause (100 % missing) -> imputed with the I-SPY2 TRAIN mode; the other
 # variables with missing values are imputed with the I-SPY2 train median (as the step-04 pipeline imputers, whose
-# fitted statistics are checked to be equal). Imputation is written to imputation.csv and printed. Because menopause
-# is constant in I-SPY1, its coefficient only shifts the clinical logit by a constant: no effect on the AUROC of (a),
-# (b) and of the logit-scale fusions (c-f, mean logit or val-fitted), but it does affect (h) (a * p_clin + (1 - a) *
-# p_cnn is not invariant to a logit shift), calibration and the thresholded metrics.
+# fitted statistics, and those of the multimodal students' preprocessors, are checked to be equal). Imputation is
+# written to imputation.csv and printed. Because menopause is constant in I-SPY1, its coefficient only shifts the
+# clinical logit by a constant: no effect on the AUROC of (a), (b), of the multimodal students (d-f: linear head on
+# [image embedding, clinical]) and of the logit-scale fusions (c, d0, mean logit or val-fitted), but it does affect (h)
+# (a * p_clin + (1 - a) * p_cnn is not invariant to a logit shift), calibration and the thresholded metrics.
 # Reproduction check (always): the frozen models are re-applied to the I-SPY2 val patients and must reproduce the
 # step-06 val predictions (max |diff| <= --check-tol), so I-SPY1 sees exactly the models of step 06.
 # Patients without an ok T0 tensor / mask are excluded and listed (excluded.csv). Subtypes from the cohort column.
@@ -26,7 +29,8 @@
 # Usage:
 #     python scripts/07_external_ispy1.py --cohort results/cohort/default/cohort.csv \
 #         --teacher results/04_train_teacher/nested_cv --student results/05_train_student/main \
-#         --control results/05_train_student/ctrl_clinical_emb --eval06 results/06_evaluate/final \
+#         --control results/05_train_student/mm_ctrl --student-image results/05_train_student/r18_main \
+#         --eval06 results/06_evaluate/final \
 #         --tensors $DATA_ROOT/tensors_ispy1 --masks $DATA_ROOT/t0_masks_ispy1 \
 #         --ispy2-tensors $DATA_ROOT/tensors --ispy2-masks $DATA_ROOT/t0_masks --weights $DATA_ROOT/weights/weights.pt
 # On rdlab: slurm/07_external_ispy1.sbatch (builds the I-SPY1 tensors and masks with 02c / 02d --dataset spy1 first).
@@ -50,7 +54,7 @@ import torch
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from ispy2pcr.models.resnet import ResNet18In  # noqa: E402
+from ispy2pcr.models.resnet import ResNet18Clin, ResNet18In  # noqa: E402
 
 
 def _load(name, file):
@@ -67,7 +71,7 @@ step06 = _load("step06", "06_evaluate.py")
 
 CLIN = step04.CLIN
 MODELS = [m for m in step06.MODELS if m[0] != "g"]       # (g) needs T1-T3
-IMAGE = ["cnn_cbms", "student", "student_l0", "student_ctrl"]
+IMAGE = ["cnn_cbms", "student", "student_l0", "student_ctrl", "student_img"]     # reproduced on I-SPY2 val
 
 
 # %%
@@ -127,27 +131,48 @@ def roi_frame(pids, tensors, masks):
     return pd.DataFrame(rows), pd.DataFrame(excl, columns=["pid", "reason"])
 
 
-def student_probs(run, lams, frame, device):
-    """Seed-ensemble probabilities of a step-05 ResNet18 run at each lambda in `lams` (dict name -> lambda)."""
+def student_probs(run, lams, frame, device, clin=None, imput=None):
+    """Seed-ensemble probabilities of a step-05 ResNet18 run at each lambda in `lams` (dict name -> lambda).
+    Multimodal runs (student_inputs image_clinical) also take `clin` (clinical rows aligned with frame) through the
+    run's own clinical_preprocessor.joblib, whose imputer statistics must equal the explicit imputation `imput`."""
     cfg = read_json(os.path.join(run, "config.json"))
     if cfg.get("arch") != "resnet18":
         raise SystemExit(f"{run} is not a ResNet18 student run")
     X = np.stack([np.load(p).astype(np.float32) for p in frame.path])
     x = step05c.make_inputs(X, None, frame, cfg["roi_size"], False)
+    c = None
+    if cfg.get("student_inputs", "image") == "image_clinical":
+        pre = joblib.load(os.path.join(run, "clinical_preprocessor.joblib"))
+        if imput is not None:
+            check_imputers(pre, imput)
+        if list(clin.pid) != list(frame.pid):
+            raise SystemExit("clinical rows not aligned with the image frame")
+        c = torch.tensor(pre.transform(clin[cfg["clinical_columns"]]), dtype=torch.float32)
     out = {}
     for name, lam in lams.items():
         ps = []
         for seed in cfg["seeds"]:
-            m = ResNet18In(9, pretrained=False, dropout=cfg["recipe_params"]["dropout"])
+            if c is None:
+                m = ResNet18In(9, pretrained=False, dropout=cfg["recipe_params"]["dropout"])
+            else:
+                m = ResNet18Clin(9, c.shape[1], pretrained=False, dropout=cfg["recipe_params"]["dropout"])
             sd = torch.load(os.path.join(run, "weights", f"lambda{lam:g}_seed{seed}.pt"), map_location="cpu",
                             weights_only=True)
             m.load_state_dict(sd, strict=True)
-            ps.append(step05c.predict(m.to(device), x, device))
+            ps.append(predict(m.to(device), x, device, c))
         out[name] = pd.Series(np.mean(ps, axis=0), index=frame.pid.to_numpy())
     return out, cfg
 
 
-def all_probs(df, frame, args, device, teacher_models, scfg_lam, ccfg_lam):
+@torch.no_grad()
+def predict(model, x, device, clin=None, bs=64):
+    model.eval()
+    return torch.cat([torch.sigmoid(model(x[i:i + bs].to(device)) if clin is None else
+                                    model(x[i:i + bs].to(device), clin[i:i + bs].to(device))).view(-1).cpu()
+                      for i in range(0, len(x), bs)]).numpy()
+
+
+def all_probs(df, frame, args, device, teacher_models, lams, imput=None):
     """Image-only and clinical probabilities of the frozen models for the patients of `frame` (df: clinical rows)."""
     emb_model = step03.load_cbms_cnn(args.weights, device)
     E = step03.embed(emb_model, frame.path.tolist(), device)
@@ -159,9 +184,10 @@ def all_probs(df, frame, args, device, teacher_models, scfg_lam, ccfg_lam):
     P["clinical_emb"] = teacher_models["clinical_emb"].predict_proba(d)[:, 1]
     P["cnn_cbms"] = step06.cbms_cnn_probs(args.weights, os.path.dirname(frame.path.iloc[0]), frame.pid.tolist(),
                                           device).to_numpy()
-    st, _ = student_probs(args.student, {"student": scfg_lam, "student_l0": 0.0}, frame, device)
-    ct, _ = student_probs(args.control, {"student_ctrl": ccfg_lam}, frame, device)
-    for k, v in {**st, **ct}.items():
+    st, _ = student_probs(args.student, {"student": lams["student"], "student_l0": 0.0}, frame, device, d, imput)
+    ct, _ = student_probs(args.control, {"student_ctrl": lams["control"]}, frame, device, d, imput)
+    it, _ = student_probs(args.student_image, {"student_img": lams["image"]}, frame, device)
+    for k, v in {**st, **ct, **it}.items():
         P[k] = v.reindex(P.index).to_numpy()
     return P
 
@@ -169,7 +195,7 @@ def all_probs(df, frame, args, device, teacher_models, scfg_lam, ccfg_lam):
 def fuse(P, val_P, y_val, alpha):
     """Fusion rows of step 06 (mean logit, val-fitted LR, late fusion) with every weight from I-SPY2 val."""
     names = {m[0]: m[1] for m in MODELS}
-    for mid, img in (("c", "cnn_cbms"), ("d", "student"), ("e", "student_l0"), ("f", "student_ctrl")):
+    for mid, img in step06.LATE_FUSIONS:
         P[names[mid]] = step06.mean_logit(P.clinical, P[img])
         f = step06.fit_on_val(y_val, val_P.clinical, val_P[img])
         P[names[mid] + " [val-fit]"] = f(P.clinical, P[img])
@@ -184,6 +210,7 @@ def main(argv=None):
     ap.add_argument("--teacher", required=True, help="step-04 run (teacher.joblib of clinical, clinical_emb)")
     ap.add_argument("--student", required=True, help="step-05 main run (ResNet18)")
     ap.add_argument("--control", required=True, help="step-05 control run (clinical_emb teacher)")
+    ap.add_argument("--student-image", required=True, help="step-05 image-only run (ablation d0)")
     ap.add_argument("--eval06", required=True, help="step-06 run folder (I-SPY2 val predictions, alpha)")
     ap.add_argument("--tensors", required=True, help="I-SPY1 T0 tensors (02c --dataset spy1)")
     ap.add_argument("--masks", required=True, help="I-SPY1 T0 masks (02d --dataset spy1)")
@@ -222,7 +249,8 @@ def main(argv=None):
 
     # frozen I-SPY2 artefacts
     for k, path in (("student", os.path.join(args.student, "predictions_ensemble.csv")),
-                    ("control", os.path.join(args.control, "predictions_ensemble.csv"))):
+                    ("control", os.path.join(args.control, "predictions_ensemble.csv")),
+                    ("student_image", os.path.join(args.student_image, "predictions_ensemble.csv"))):
         if md5(path) != cfg06["md5"][k]:
             raise SystemExit(f"{path} is not the one step 06 evaluated (md5)")
     if os.path.realpath(cfg06["teacher"]) != os.path.realpath(args.teacher):
@@ -230,6 +258,7 @@ def main(argv=None):
     teacher_models = {fs: joblib.load(os.path.join(args.teacher, fs, "teacher.joblib"))
                       for fs in ("clinical", "clinical_emb")}
     lam_s, lam_c = float(cfg06["student_selected_lambda"]), float(cfg06["control_selected_lambda"])
+    lams = dict(student=lam_s, control=lam_c, image=float(cfg06["image_selected_lambda"]))
     alpha = float(cfg06["late_fusion_alpha"])
 
     coh = pd.read_csv(args.cohort)
@@ -245,7 +274,7 @@ def main(argv=None):
     print(imput.round(3).to_string(index=False))
     print(f"menopause: {imput.set_index('variable').frac_missing['menopause']:.0%} missing in I-SPY1 -> imputed with the "
           f"I-SPY2 train mode = {imput.set_index('variable').value['menopause']:g} (constant: shifts the clinical "
-          "logit only; AUROC of a, b, c-f unaffected; h, calibration and thresholds can be)")
+          "logit only; AUROC of a, b, c, d-f, d0 unaffected; h, calibration and thresholds can be)")
 
     # reproduction check on I-SPY2 val
     pred06 = pd.read_csv(os.path.join(args.eval06, "predictions.csv"))
@@ -253,7 +282,7 @@ def main(argv=None):
     f2, ex2 = roi_frame(val2.pid.tolist(), args.ispy2_tensors, args.ispy2_masks)
     if len(ex2):
         raise SystemExit(f"I-SPY2 val patients without tensor / mask: {ex2.pid.tolist()[:3]}")
-    Pv = all_probs(val2, f2, args, device, teacher_models, lam_s, lam_c)
+    Pv = all_probs(val2, f2, args, device, teacher_models, lams)       # raw I-SPY2 val rows (own imputers)
     chk = pd.DataFrame([dict(model=c, n=len(Pv), max_abs_diff=float((Pv[c] - v06[c].reindex(Pv.index)).abs().max()))
                         for c in ["clinical", "clinical_emb", *IMAGE]])
     print("reproduction of the step-06 I-SPY2 val predictions:\n" + chk.to_string(index=False))
@@ -272,7 +301,7 @@ def main(argv=None):
     for r in frame[frame.roi_fallback == 1].itertuples():
         print(f"WARNING: {r.pid}: empty central-slice mask, ROI on the crop centre (roi_fallback=1)")
     ext = ext[ext.pid.isin(frame.pid)].reset_index(drop=True)
-    P1 = all_probs(ext, frame, args, device, teacher_models, lam_s, lam_c)
+    P1 = all_probs(ext, frame, args, device, teacher_models, lams, imput)
 
     y_val = val2.set_index("pid").pCR.astype(int).reindex(v06.index).to_numpy()
     val_P = v06[["clinical", *IMAGE]]
@@ -304,7 +333,7 @@ def main(argv=None):
     excl.to_csv(os.path.join(out, "excluded.csv"), index=False)
     cfg = dict(vars(args), previous_runs=others, n_external=len(ext), n_pcr_external=int(ext.pCR.sum()),
                n_excluded=len(excl), roi_fallback=int(frame.roi_fallback.sum()), student_selected_lambda=lam_s,
-               control_selected_lambda=lam_c, late_fusion_alpha=alpha, models_omitted=["g teacher_full (needs T1-T3)"],
+               control_selected_lambda=lam_c, image_selected_lambda=lams["image"], late_fusion_alpha=alpha, models_omitted=["g teacher_full (needs T1-T3)"],
                torch=torch.__version__,
                md5=dict(cohort=md5(args.cohort), weights=md5(args.weights),
                         index=md5(os.path.join(args.tensors, "tensors_index.csv")),

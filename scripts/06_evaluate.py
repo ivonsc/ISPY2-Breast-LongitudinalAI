@@ -3,9 +3,12 @@
 #
 # Nothing is fitted or chosen on test. The models come from earlier steps:
 #   step 04 run (nested_cv): clinical LR, clinical + T0 CBMS embedding (PCA 10), full teacher; C by inner CV on train
-#   step 05 main run:        student ensemble at the lambda selected on val, and at lambda = 0 (ablation); the
-#                            student is the ResNet18 on the 128-px T0 tumour ROI with the 05c recipe (2026-12-24)
-#   step 05 control run:     student distilled from the clinical_emb teacher (no T1-T3), lambda selected on val
+#   step 05 main run:        MULTIMODAL student (--student-inputs image_clinical, 2026-12-24: ResNet18 on the 128-px
+#                            T0 tumour ROI + the 6 clinical variables before the head, 05c recipe), seed ensemble at
+#                            the lambda selected on val, and at lambda = 0 (intermediate fusion without teacher)
+#   step 05 control run:     multimodal student distilled from the clinical_emb teacher (no T1-T3), lambda on val
+#   step 05 image run:       image-only ResNet18 student (--student-inputs image; e.g. r18_main), full teacher,
+#                            lambda selected on val -> ablation d0 (late fusion with the clinical LR, as before)
 #   CBMS CNN:                published weights (weights.pt), probabilities computed here on the whole 256-px T0
 #                            tensors (the CBMS input), unchanged
 #
@@ -13,22 +16,26 @@
 #   a  clinical               clinical LR (step 04 "clinical")
 #   b  clinical_emb           clinical + CBMS embedding, PCA 10 (step 04 "clinical_emb")
 #   c  clinical+cnn_cbms      fusion of the clinical LR and the CBMS CNN
-#   d  clinical+student       fusion with the student at the selected lambda           (proposed model)
-#   e  clinical+student_l0    fusion with the student at lambda = 0                     (ablation: no teacher)
-#   f  clinical+student_ctrl  fusion with the control student (clinical_emb teacher)    (control: no T1-T3)
+#   d  student                multimodal student at the selected lambda                 (proposed model)
+#   e  student_l0             multimodal student at lambda = 0                          (ablation: no teacher)
+#   f  student_ctrl           multimodal control student (clinical_emb teacher)          (control: no T1-T3)
+#   d0 clinical+student_img   fusion of the clinical LR and the image-only student at its selected lambda
+#                             (ablation: clinical variables late-fused instead of inside the network)
 #   g  teacher_full           step-04 full teacher: uses T1-T3 at test time -> upper bound, not deployable
 #   h  late_fusion_cbms       CBMS late fusion re-evaluated: a * p_clin + (1 - a) * p_cnn_cbms, a in 0..1 (101
 #                             values) by val AUROC (first maximum, as CBMS A2), p_clin = the clinical LR above.
 #                             p_clin is at the balanced 50 % prior and p_cnn at the train prior, so this alpha is
 #                             not comparable to the published CBMS alpha (it is a re-evaluation of the method)
-# Fusion (c-f), main analysis, decided 2026-12-24 BEFORE any test result: parameter-free,
-#   logit(p) = (logit(p_clin) + logit(p_cnn)) / 2 ; nothing fitted on val or test.
-# Sensitivity (c_val-f_val, fit="fitted on val"): second-level LR without penalty on [logit p_clin, logit p_cnn]
+# Late fusion (c, d0), main analysis, decided 2026-12-24 BEFORE any test result: parameter-free,
+#   logit(p) = (logit(p_clin) + logit(p_cnn)) / 2 ; nothing fitted on val or test. d-f need no fusion (the clinical
+#   variables are inside the student).
+# Sensitivity (c_val, d0_val, fit="fitted on val"): second-level LR without penalty on [logit p_clin, logit p_cnn]
 #   fitted on the 99 val patients (as the CBMS alpha). Its val metrics are in-sample.
-# Supplementary (image only): cnn_cbms, student, student_l0, student_ctrl.
+# Supplementary (image only): cnn_cbms, student_img.
 # Threshold: Youden on val for every model, applied unchanged to test (and to every subtype).
-# Comparisons (comparisons.csv): paired DeLong + paired bootstrap CI of the AUROC difference for d vs c, e, f (also
-#   for the val-fitted versions); p-values not adjusted for multiplicity.
+# Comparisons (comparisons.csv): paired DeLong + paired bootstrap CI of the AUROC difference for d vs c, e, f, d0
+#   and e vs d0 (intermediate vs late fusion), d and e vs a (does the image branch add to the clinical LR? the
+#   multimodal students start from a clinical LR fitted on train); p-values not adjusted for multiplicity.
 # Subtypes (subtypes.csv): HRposHER2neg, HER2pos, TripleNeg from the cohort column `subtype` (step 01); descriptive,
 #   small n; AUROC is NaN when a subtype has a single class.
 # Calibration: calibration.csv (quantile bins) and, per model, the logistic recalibration slope and intercept
@@ -37,7 +44,8 @@
 #   prior; AUROC and the val-chosen threshold do not depend on it.
 #
 # Guards: the step-04 run must be nested-CV; the main student must use the "full" teacher and the control the
-# "clinical_emb" teacher of the SAME step-04 run, whose targets must be unchanged since (md5), with the same cohort
+# "clinical_emb" teacher of the SAME step-04 run (both multimodal; the image run image-only, full teacher, same
+# recipe / ROI / lambdas / tensors / masks, seeds may differ), whose targets must be unchanged since (md5), with the same cohort
 # and tensors index (md5) and otherwise identical step-05 settings; every val/test patient must have every
 # prediction and an ok T0 row. Test is
 # evaluated once: an existing run folder is refused, and a second run under 06_evaluate needs
@@ -46,13 +54,14 @@
 # Usage:
 #     python scripts/06_evaluate.py --cohort results/cohort/default/cohort.csv \
 #         --teacher results/04_train_teacher/nested_cv --student results/05_train_student/main \
-#         --control results/05_train_student/ctrl_clinical_emb --tensors $DATA_ROOT/tensors \
+#         --control results/05_train_student/mm_ctrl --student-image results/05_train_student/r18_main \
+#         --tensors $DATA_ROOT/tensors \
 #         --weights $DATA_ROOT/weights/weights.pt --run-name final
 # On rdlab: slurm/06_evaluate.sbatch.
 # Outputs (results/06_evaluate/<run_name>/):
 #     main_table.csv     per model: fit, val AUROC, test AUROC [95 % bootstrap CI], Brier, calibration, threshold
 #                        (val Youden) and test recall / specificity / precision / F1
-#     comparisons.csv    d vs c, e, f: AUROCs, difference, bootstrap CI, DeLong p
+#     comparisons.csv    d vs c, e, f, d0; e vs d0: AUROCs, difference, bootstrap CI, DeLong p
 #     subtypes.csv       per model x subtype (test)
 #     calibration.csv    per model: quantile bins (test)
 #     predictions.csv    pid, split, subtype, pCR, one column per model
@@ -93,21 +102,19 @@ MODELS = [  # id, name, fit, description
     ("a", "clinical", "train (C by inner CV)", "clinical LR"),
     ("b", "clinical_emb", "train (C by inner CV)", "clinical + CBMS embedding (PCA 10)"),
     ("c", "clinical+cnn_cbms", "parameter-free", "mean logit: clinical LR, CBMS CNN"),
-    ("d", "clinical+student", "parameter-free", "mean logit: clinical LR, student (selected lambda)"),
-    ("e", "clinical+student_l0", "parameter-free", "mean logit: clinical LR, student lambda = 0 (ablation)"),
-    ("f", "clinical+student_ctrl", "parameter-free", "mean logit: clinical LR, control student (clinical_emb)"),
+    ("d", "student", "train (fixed schedule)", "multimodal student (T0 ROI + clinical), selected lambda"),
+    ("e", "student_l0", "train (fixed schedule)", "multimodal student, lambda = 0 (intermediate fusion, no teacher)"),
+    ("f", "student_ctrl", "train (fixed schedule)", "multimodal control student (clinical_emb teacher, no T1-T3)"),
+    ("d0", "clinical+student_img", "parameter-free",
+     "mean logit: clinical LR, image-only student at its selected lambda (ablation)"),
     ("g", "teacher_full", "train (C by inner CV)", "full teacher: uses T1-T3 at test (upper bound)"),
     ("h", "late_fusion_cbms", "alpha on val", "CBMS late fusion a*p_clin + (1-a)*p_cnn, alpha by val AUROC"),
     ("c_val", "clinical+cnn_cbms [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, CBMS CNN"),
-    ("d_val", "clinical+student [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, student"),
-    ("e_val", "clinical+student_l0 [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, student l=0"),
-    ("f_val", "clinical+student_ctrl [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, control"),
+    ("d0_val", "clinical+student_img [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, image student"),
     ("cnn_cbms", "cnn_cbms", "image only", "CBMS CNN alone (supplementary)"),
-    ("student", "student", "image only", "student alone, selected lambda (supplementary)"),
-    ("student_l0", "student_l0", "image only", "student alone, lambda = 0 (supplementary)"),
-    ("student_ctrl", "student_ctrl", "image only", "control student alone (supplementary)"),
+    ("student_img", "student_img", "image only", "image-only student alone, selected lambda (supplementary)"),
 ]
-COMPARISONS = [("d", "c"), ("d", "e"), ("d", "f"), ("d_val", "c_val"), ("d_val", "e_val"), ("d_val", "f_val")]
+COMPARISONS = [("d", "c"), ("d", "e"), ("d", "f"), ("d", "d0"), ("e", "d0"), ("d", "a"), ("e", "a")]
 
 
 # %%
@@ -180,16 +187,27 @@ def load_teacher(run):
 
 SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr", "batch_size", "max_epochs",
                  "patience", "lr_patience", "min_delta", "t0_source", "stop_metric", "min_epochs", "arch", "recipe",
-                 "roi_size", "reg_epochs", "base_epochs", "resnet_weights", "masks", "recipe_params"]
+                 "roi_size", "reg_epochs", "base_epochs", "resnet_weights", "masks", "recipe_params", "student_inputs",
+                 "clinical_columns", "clin_init", "clin_lr", "clin_init_coef", "clin_init_intercept"]
 SAME_MD5 = ["index", "masks_index", "recipes_script"]
+# image-only run (d0) vs main: may differ in the inputs and the seeds; the recipes script md5 / masks path only warn
+IMG_FREE = ["seeds", "student_inputs", "clinical_columns", "masks", "clin_init", "clin_lr", "clin_init_coef",
+            "clin_init_intercept"]
 
 
-def load_student(run, teacher_run, feature_set, cohort_md5):
+def inputs_of(cfg):
+    """Student inputs of a step-05 run (runs before 2026-12-24 were image only)."""
+    return cfg.get("student_inputs", "image")
+
+
+def load_student(run, teacher_run, feature_set, cohort_md5, inputs="image_clinical"):
     """Seed-ensemble probabilities (val, test) at the selected lambda and at lambda = 0. The student must have been
-    distilled from THIS teacher run's current targets (md5) and trained on this cohort (md5)."""
+    distilled from THIS teacher run's current targets (md5), trained on this cohort (md5), with these inputs."""
     cfg = read_json(os.path.join(run, "config.json"))
     if "selected_lambda" not in cfg:
         raise SystemExit(f"{run} has no selected_lambda: step 05 did not finish")
+    if inputs_of(cfg) != inputs:
+        raise SystemExit(f"{run} is a '{inputs_of(cfg)}' student, expected '{inputs}'")
     if cfg.get("teacher_feature_set") != feature_set:
         raise SystemExit(f"{run} was distilled from '{cfg.get('teacher_feature_set')}', expected '{feature_set}'")
     if os.path.realpath(cfg["teacher"]) != os.path.realpath(teacher_run):
@@ -240,20 +258,24 @@ def check_cbms(ours, csvs, weights):
 
 
 # %%
-def build_predictions(coh, teacher, student, control, cnn, y_val):
+LATE_FUSIONS = (("c", "cnn_cbms"), ("d0", "student_img"))       # (row, image model) late-fused with p_clin
+
+
+def build_predictions(coh, teacher, student, control, image, cnn, y_val):
     """Every model's probabilities for val and test patients (DataFrame indexed by pid)."""
     pids = coh.pid.tolist()
     P = pd.DataFrame(index=pids)
     for name, s in (("clinical", teacher["clinical"]), ("clinical_emb", teacher["clinical_emb"]),
                     ("teacher_full", teacher["full"]), ("cnn_cbms", cnn), ("student", student["selected"]),
-                    ("student_l0", student["l0"]), ("student_ctrl", control["selected"])):
+                    ("student_l0", student["l0"]), ("student_ctrl", control["selected"]),
+                    ("student_img", image["selected"])):
         missing = set(pids) - set(s.index)
         if missing:
             raise SystemExit(f"{name}: no prediction for {len(missing)} val/test patients, e.g. {sorted(missing)[:3]}")
         P[name] = s.reindex(pids).to_numpy(float)
     val = (coh.split == "val").to_numpy()
     fits = {}
-    for mid, img in (("c", "cnn_cbms"), ("d", "student"), ("e", "student_l0"), ("f", "student_ctrl")):
+    for mid, img in LATE_FUSIONS:
         name = dict((m[0], m[1]) for m in MODELS)[mid]
         P[name] = mean_logit(P.clinical, P[img])
         f = fit_on_val(y_val, P.clinical[val], P[img][val])
@@ -310,8 +332,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
     ap.add_argument("--teacher", required=True, help="step-04 run folder (nested_cv)")
-    ap.add_argument("--student", required=True, help="step-05 run distilled from the full teacher (main)")
-    ap.add_argument("--control", required=True, help="step-05 run distilled from clinical_emb (ctrl_clinical_emb)")
+    ap.add_argument("--student", required=True, help="step-05 multimodal run distilled from the full teacher")
+    ap.add_argument("--control", required=True, help="step-05 multimodal run distilled from clinical_emb (mm_ctrl)")
+    ap.add_argument("--student-image", required=True,
+                    help="step-05 image-only run distilled from the full teacher (r18_main): ablation d0")
     ap.add_argument("--tensors", required=True, help="folder with <pid>_T0.npy (02c)")
     ap.add_argument("--weights", required=True, help="CBMS CNN state_dict (weights.pt)")
     ap.add_argument("--cbms-emb-csv", nargs="*", default=[],
@@ -352,10 +376,20 @@ def main(argv=None):
     cohort_md5 = md5(args.cohort)
     student, scfg = load_student(args.student, args.teacher, "full", cohort_md5)
     control, ccfg = load_student(args.control, args.teacher, "clinical_emb", cohort_md5)
+    image, icfg = load_student(args.student_image, args.teacher, "full", cohort_md5, inputs="image")
     diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
     diff += [f"md5 {k}" for k in SAME_MD5 if scfg["md5"].get(k) != ccfg["md5"].get(k)]
     if diff:
         raise SystemExit(f"main and control students differ in more than the teacher: {diff}")
+    diff = [k for k in SAME_SETTINGS if k not in IMG_FREE and scfg.get(k) != icfg.get(k)]
+    diff += [f"md5 {k}" for k in ("index", "masks_index") if scfg["md5"].get(k) != icfg["md5"].get(k)]
+    if diff:
+        raise SystemExit(f"image-only and multimodal students differ in more than the inputs / seeds: {diff}")
+    for k in ("masks", "seeds"):
+        if scfg.get(k) != icfg.get(k):
+            print(f"note: image-only run {k} = {icfg.get(k)} vs multimodal {scfg.get(k)}")
+    if scfg["md5"].get("recipes_script") != icfg["md5"].get("recipes_script"):
+        print("WARNING: the 05c recipes script changed between the image-only and the multimodal runs (md5)")
     t_md5 = tcfg.get("md5", {})
     if t_md5.get("cohort") != cohort_md5:
         raise SystemExit(f"--cohort is not the cohort the step-04 run {args.teacher} was fitted with (md5)")
@@ -394,13 +428,15 @@ def main(argv=None):
         print("CBMS CNN probabilities vs CBMS CSVs:\n" + chk.to_string(index=False))
         if (chk.max_abs_diff > 1e-3).any() or chk.n.eq(0).any():
             raise SystemExit("our CBMS CNN probabilities do not match the CBMS CSVs: nothing written")
-    P, fits = build_predictions(coh, teacher, student, control, cnn, y_val)
+    P, fits = build_predictions(coh, teacher, student, control, image, cnn, y_val)
     main_t, comp, sub, cal = evaluate(P, coh, args)
 
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
                test=int((coh.split == "test").sum())), cbms_cnn_val_auroc=cnn_val_auroc,
                lambda0_main_vs_control_max_abs_diff=float(l0),
                student_selected_lambda=scfg["selected_lambda"], control_selected_lambda=ccfg["selected_lambda"],
+               image_selected_lambda=icfg["selected_lambda"], student_inputs=inputs_of(scfg),
+               seeds=dict(student=scfg.get("seeds"), control=ccfg.get("seeds"), image=icfg.get("seeds")),
                student_arch=scfg.get("arch", "cbmscnn"), student_recipe=scfg.get("recipe"),
                student_roi_size=scfg.get("roi_size"),
                teacher_C={fs: tcfg["feature_sets"][fs]["selected_C"] for fs in ("clinical", "clinical_emb", "full")},
@@ -409,7 +445,8 @@ def main(argv=None):
                    **{f"teacher_{fs}": md5(os.path.join(args.teacher, fs, "predictions.csv"))
                       for fs in ("clinical", "clinical_emb", "full")},
                    student=md5(os.path.join(args.student, "predictions_ensemble.csv")),
-                   control=md5(os.path.join(args.control, "predictions_ensemble.csv"))))
+                   control=md5(os.path.join(args.control, "predictions_ensemble.csv")),
+                   student_image=md5(os.path.join(args.student_image, "predictions_ensemble.csv"))))
     os.makedirs(out)
     main_t.to_csv(os.path.join(out, "main_table.csv"), index=False)
     comp.to_csv(os.path.join(out, "comparisons.csv"), index=False)
@@ -426,7 +463,7 @@ def main(argv=None):
             "threshold", "recall_pcr", "specificity", "precision_pcr", "f1_pcr"]
     print(f"student: {scfg.get('arch', 'cbmscnn')} recipe {scfg.get('recipe')} ROI {scfg.get('roi_size')}")
     print(f"\ntest (n={len(coh[coh.split == 'test'])}); lambda student {scfg['selected_lambda']:g}, control "
-          f"{ccfg['selected_lambda']:g}; late-fusion alpha {fits['late_fusion_alpha']:.2f}")
+          f"{ccfg['selected_lambda']:g}, image-only {icfg['selected_lambda']:g}; late-fusion alpha {fits['late_fusion_alpha']:.2f}")
     print(main_t[cols].round(3).to_string(index=False))
     print("\npaired comparisons (DeLong, unadjusted):\n" + comp.round(4).to_string(index=False))
     print(f"-> {out}")

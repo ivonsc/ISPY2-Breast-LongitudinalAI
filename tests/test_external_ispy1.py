@@ -23,10 +23,11 @@ def _load(name, file):
 step03 = _load("step03", "03_extract_embeddings.py")
 step04 = _load("step04", "04_train_teacher.py")
 step05c = _load("step05c", "05c_diagnose_recipe.py")
+step05 = _load("step05", "05_train_student.py")
 step06 = _load("step06", "06_evaluate.py")
 step07 = _load("step07", "07_external_ispy1.py")
 from ispy2pcr.models.mri_cnn_model import A1_MRI_CNN  # noqa: E402
-from ispy2pcr.models.resnet import ResNet18In  # noqa: E402
+from ispy2pcr.models.resnet import ResNet18Clin, ResNet18In  # noqa: E402
 
 ROI = 8
 
@@ -108,25 +109,36 @@ def setup(tmp_path):
                     t0_source="breastdcedl", stop_metric="auroc", min_epochs=0, arch="resnet18", recipe="reg_short",
                     roi_size=ROI, reg_epochs=12, base_epochs=40, resnet_weights="imagenet", masks="m2",
                     recipe_params=rp)
-    for run, fs, lam in (("student", "full", 0.5), ("control", "clinical_emb", 0.5)):
+    pre = step05.clinical_preprocessor().fit(i2[i2.split == "train"][step05.CLIN])
+    c = torch.tensor(pre.transform(vt[step05.CLIN]), dtype=torch.float32)
+    for run, fs, lam, mm in (("student", "full", 0.5, True), ("control", "clinical_emb", 0.5, True),
+                             ("image", "full", 0.0, False)):
         d = tmp_path / run
         (d / "weights").mkdir(parents=True)
+        if mm:
+            joblib.dump(pre, d / "clinical_preprocessor.joblib")
         ens = []
         for l in settings["lambdas"]:
             ps = []
             for s in settings["seeds"]:
-                torch.manual_seed(100 * s + int(10 * l) + (fs == "full"))
-                m = ResNet18In(9, pretrained=False, dropout=rp["dropout"])
+                torch.manual_seed(100 * s + int(10 * l) + (fs == "full") + 7 * mm)
+                if mm:
+                    m = ResNet18Clin(9, 6, pretrained=False, dropout=rp["dropout"])
+                    with torch.no_grad():
+                        m.clin_fc.weight[:] = 1.0                 # clinical inputs matter
+                else:
+                    m = ResNet18In(9, pretrained=False, dropout=rp["dropout"])
                 torch.save(m.state_dict(), d / "weights" / f"lambda{l:g}_seed{s}.pt")
-                ps.append(step05c.predict(m, x, torch.device("cpu")))
+                ps.append(step05.predict(m, x, torch.device("cpu"), clin=c if mm else None))
             ens.append(pd.DataFrame(dict(pid=vt.pid, split=vt.split, lam=l, p_student=np.mean(ps, axis=0))))
         pd.concat(ens).to_csv(d / "predictions_ensemble.csv", index=False)
         md5s = dict(cohort=step06.md5(tmp_path / "cohort.csv"), teacher_targets=step06.md5(t / fs / "targets_train.csv"),
                     index=step06.md5(tmp_path / "t2" / "tensors_index.csv"), masks_index="m", recipes_script="r")
+        extra = dict(student_inputs="image_clinical", clinical_columns=step05.CLIN) if mm else {}
         (d / "config.json").write_text(json.dumps(dict(settings, selected_lambda=lam, teacher=str(t),
-                                                       teacher_feature_set=fs, md5=md5s)))
+                                                       teacher_feature_set=fs, md5=md5s, **extra)))
     common = ["--cohort", str(tmp_path / "cohort.csv"), "--teacher", str(t), "--student", str(tmp_path / "student"),
-              "--control", str(tmp_path / "control"), "--weights", str(tmp_path / "weights.pt"),
+              "--control", str(tmp_path / "control"), "--student-image", str(tmp_path / "image"), "--weights", str(tmp_path / "weights.pt"),
               "--results", str(tmp_path / "res"), "--n-boot", "50"]
     step06.main(common + ["--tensors", str(tmp_path / "t2"), "--l0-tol", "1"])
     return tmp_path, common
@@ -158,7 +170,9 @@ def test_external_outputs(setup, capsys):
     assert imp.n_missing["menopause"] == 14 and imp.value["menopause"] == tr.menopause.mode().iloc[0]
     assert imp.n_missing["HR"] == 1 and imp.value["HR"] == tr.HR.median()
     c = pd.read_csv(out / "comparisons.csv")
-    assert set(zip(c.id_a, c.id_b)) >= {("d", "c"), ("d", "e"), ("d", "f")}
+    assert set(zip(c.id_a, c.id_b)) >= {("d", "c"), ("d", "e"), ("d", "f"), ("d", "d0")}
+    p = pd.read_csv(out / "predictions.csv")
+    assert p.student.nunique() > 1 and p.student_img.notna().all()
 
 
 def test_nothing_fitted_on_ispy1(setup):

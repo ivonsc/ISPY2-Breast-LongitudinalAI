@@ -52,7 +52,9 @@ def make_fake(root, n_val=60, n_test=60, seed=0):
     settings = dict(init="scratch", seeds=[0, 1], lambdas=[0, .25, .5], temperature=1.0, teacher_prior="shift",
                     lr=1e-4, batch_size=8, max_epochs=60, patience=5, lr_patience=10, min_delta=1e-4,
                     t0_source="breastdcedl")
-    for run, fs, lam in (("student", "full", 0.5), ("control", "clinical_emb", 0.25)):
+    for run, fs, lam, inputs, seeds in (("student", "full", 0.5, "image_clinical", [0, 1]),
+                                        ("control", "clinical_emb", 0.25, "image_clinical", [0, 1]),
+                                        ("image", "full", 0.0, "image", [0])):
         d = root / run
         d.mkdir()
         e = pd.concat([pd.DataFrame(dict(pid=pid, split=coh.split, lam=l, p_student=noisy(sc)))
@@ -60,8 +62,9 @@ def make_fake(root, n_val=60, n_test=60, seed=0):
         e.to_csv(d / "predictions_ensemble.csv", index=False)
         md5s = dict(cohort=step06.md5(root / "cohort.csv"), teacher_targets=step06.md5(t / fs / "targets_train.csv"),
                     index=step06.md5(tens / "tensors_index.csv"))
-        (d / "config.json").write_text(json.dumps(dict(settings, selected_lambda=lam, teacher=str(t),
-                                                       teacher_feature_set=fs, md5=md5s)))
+        (d / "config.json").write_text(json.dumps(dict(
+            settings, seeds=seeds, selected_lambda=lam, teacher=str(t), teacher_feature_set=fs, md5=md5s,
+            **(dict(student_inputs=inputs, clinical_columns=["age"]) if inputs != "image" else {}))))
     for p_, yi in zip(pid, y):
         x = rng.random((9, 16, 16)).astype(np.float32) * 100
         x[:, 4:12, 4:12] += 100 * yi
@@ -72,7 +75,7 @@ def make_fake(root, n_val=60, n_test=60, seed=0):
 
 def run(root, name="final", *extra):
     step06.main(["--cohort", str(root / "cohort.csv"), "--teacher", str(root / "teacher"), "--student",
-                 str(root / "student"), "--control", str(root / "control"), "--tensors", str(root / "tens"),
+                 str(root / "student"), "--control", str(root / "control"), "--student-image", str(root / "image"), "--tensors", str(root / "tens"),
                  "--weights", str(root / "weights.pt"), "--results", str(root / "res"), "--run-name", name,
                  "--n-boot", "50", *extra])
     return root / "res" / "06_evaluate" / name
@@ -101,6 +104,8 @@ def test_outputs(data):
     assert cfg["student_selected_lambda"] == 0.5 and cfg["control_selected_lambda"] == 0.25
     assert 0 <= cfg["late_fusion_alpha"] <= 1
     assert cfg["student_arch"] == "cbmscnn" and cfg["student_recipe"] is None     # fake runs predate --arch
+    assert cfg["image_selected_lambda"] == 0.0 and cfg["seeds"]["image"] == [0] and cfg["student_inputs"] == \
+        "image_clinical"
 
 
 def test_models_are_built_from_the_right_inputs(data):
@@ -112,8 +117,11 @@ def test_models_are_built_from_the_right_inputs(data):
     np.testing.assert_allclose(p.student_l0, l0[p.index])
     ctrl = pd.read_csv(data / "control" / "predictions_ensemble.csv").query("lam == 0.25").set_index("pid")
     np.testing.assert_allclose(p.student_ctrl, ctrl.p_student[p.index])
-    z = (step06.logit(p.clinical) + step06.logit(p.student)) / 2
-    np.testing.assert_allclose(p["clinical+student"], 1 / (1 + np.exp(-z)))
+    img = pd.read_csv(data / "image" / "predictions_ensemble.csv").query("lam == 0").set_index("pid")
+    np.testing.assert_allclose(p.student_img, img.p_student[p.index])
+    z = (step06.logit(p.clinical) + step06.logit(p.student_img)) / 2
+    np.testing.assert_allclose(p["clinical+student_img"], 1 / (1 + np.exp(-z)))
+    assert "clinical+student" not in p                              # the multimodal student is not late-fused
     full = pd.read_csv(data / "teacher" / "full" / "predictions.csv").set_index("pid").p_teacher
     np.testing.assert_allclose(p.teacher_full, full[p.index])
     # CBMS CNN probability = published model on val_tf(x)
@@ -131,7 +139,7 @@ def test_nothing_is_chosen_on_test(data):
     t = coh.split == "test"
     coh.loc[t, "pCR"] = 1 - coh.loc[t, "pCR"]
     coh.to_csv(data / "cohort.csv", index=False)
-    for d in ("student", "control", "teacher"):                     # as if steps 04 / 05 had read this cohort
+    for d in ("student", "control", "image", "teacher"):            # as if steps 04 / 05 had read this cohort
         c = json.loads((data / d / "config.json").read_text())
         c["md5"]["cohort"] = step06.md5(data / "cohort.csv")
         (data / d / "config.json").write_text(json.dumps(c))
@@ -215,7 +223,7 @@ def test_consistency_guards(data):
     i.to_csv(idx, index=False)
     with pytest.raises(SystemExit, match="not the index the students"):
         run(data, "x")
-    for d in ("student", "control"):
+    for d in ("student", "control", "image"):
         c = json.loads((data / d / "config.json").read_text())
         c["md5"]["index"] = step06.md5(idx)
         (data / d / "config.json").write_text(json.dumps(c))
@@ -223,12 +231,26 @@ def test_consistency_guards(data):
         run(data, "x")
 
 
+def test_image_run_guards(data):
+    c = _set(data / "image" / "config.json", student_inputs="image_clinical")
+    with pytest.raises(SystemExit, match="expected 'image'"):
+        run(data, "x")
+    (data / "image" / "config.json").write_text(json.dumps(c))
+    _set(data / "student" / "config.json", student_inputs="image")
+    with pytest.raises(SystemExit, match="expected 'image_clinical'"):
+        run(data, "x")
+    _set(data / "student" / "config.json", student_inputs="image_clinical")
+    _set(data / "image" / "config.json", lr=1e-3)
+    with pytest.raises(SystemExit, match="more than the inputs"):
+        run(data, "x")
+
+
 def test_selected_lambda_zero_warns(data, capsys):
     _set(data / "student" / "config.json", selected_lambda=0.0)
     out = run(data, "z")
     assert "selected lambda is 0" in capsys.readouterr().out
-    c = pd.read_csv(out / "comparisons.csv").set_index("id_b")
-    assert c.delong_p["e"] == 1.0
+    c = pd.read_csv(out / "comparisons.csv").set_index(["id_a", "id_b"])
+    assert c.delong_p[("d", "e")] == 1.0
 
 
 def test_cnn_check_against_cbms_embeddings(data):

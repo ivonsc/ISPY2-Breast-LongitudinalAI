@@ -8,7 +8,7 @@
 # Launch from the repository root:
 #     mkdir -p slurm/logs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/07_external_ispy1.sbatch
-# Optional: RUN_NAME (default final), EVAL06 (default results/06_evaluate/final), COHORT, TEACHER, STUDENT, CONTROL,
+# Optional: RUN_NAME (default final), EVAL06 (default results/06_evaluate/final), COHORT, TEACHER, STUDENT, CONTROL, STUDENT_IMAGE,
 # CROP, CROP1 (I-SPY1 crop root; default: found from its masks), META, WEIGHTS, REASON (for --additional-run-reason), EXTRA. The conda python is called directly.
 #SBATCH --job-name=07_ispy1
 #SBATCH --nodelist=node101
@@ -24,8 +24,9 @@ PY=~/miniforge3/envs/ispy2pcr/bin/python
 : "${DATA_ROOT:?set DATA_ROOT}"
 COHORT=${COHORT:-results/cohort/default/cohort.csv}
 TEACHER=${TEACHER:-results/04_train_teacher/nested_cv}
-STUDENT=${STUDENT:-results/05_train_student/main}
-CONTROL=${CONTROL:-results/05_train_student/ctrl_clinical_emb}
+STUDENT=${STUDENT:-results/05_train_student/mm_main}             # multimodal student, full teacher
+STUDENT_IMAGE=${STUDENT_IMAGE:-results/05_train_student/r18_main}  # image-only student, full teacher (d0)
+CONTROL=${CONTROL:-results/05_train_student/mm_ctrl}
 EVAL06=${EVAL06:-results/06_evaluate/final}
 CROP=${CROP:-$DATA_ROOT/zenodo}
 META=${META:-$DATA_ROOT/breastdcedl/metadata/BreastDCEDL_metadata_min_crop.csv}
@@ -35,7 +36,7 @@ M1=$DATA_ROOT/t0_masks_ispy1
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
 
 echo "Job ${SLURM_JOB_ID:-local} on $(hostname) | $(date) | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
-for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$CONTROL/config.json" "$EVAL06/config.json" \
+for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$CONTROL/config.json" "$STUDENT_IMAGE/config.json" "$EVAL06/config.json" \
          "$META" "$WEIGHTS" "$DATA_ROOT/tensors/tensors_index.csv" "$DATA_ROOT/t0_masks/masks_index.csv"; do
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
@@ -60,7 +61,7 @@ echo "=== 02d --dataset spy1 -> $M1"
 REASONARG=()
 [ -n "${REASON:-}" ] && REASONARG=(--additional-run-reason "$REASON")
 echo "=== 07"
-"$PY" scripts/07_external_ispy1.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" \
+"$PY" scripts/07_external_ispy1.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" --student-image "$STUDENT_IMAGE" \
     --eval06 "$EVAL06" --tensors "$T1" --masks "$M1" --ispy2-tensors "$DATA_ROOT/tensors" \
     --ispy2-masks "$DATA_ROOT/t0_masks" --weights "$WEIGHTS" --run-name "${RUN_NAME:-final}" \
     ${REASONARG[@]+"${REASONARG[@]}"} ${EXTRA:-}
