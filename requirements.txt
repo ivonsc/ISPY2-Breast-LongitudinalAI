@@ -1,5 +1,6 @@
 # Python >= 3.10
-torch>=2.1
+torch>=2.1   # rdlab: torch==2.11.0+cu128 (the driver supports up to CUDA 12.8):
+             #   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 torchvision>=0.16
 torchinfo>=1.8
 numpy>=1.24
