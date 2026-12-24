@@ -227,3 +227,16 @@ def test_selected_lambda_zero_warns(data, capsys):
     assert "selected lambda is 0" in capsys.readouterr().out
     c = pd.read_csv(out / "comparisons.csv").set_index("id_b")
     assert c.delong_p["e"] == 1.0
+
+
+def test_cnn_check_against_cbms_embeddings(data):
+    """Reference = published head on CBMS embeddings; with embeddings computed by step 03 the diff is ~0."""
+    m = step06.step03.load_cbms_cnn(data / "weights.pt", torch.device("cpu"))
+    coh = pd.read_csv(data / "cohort.csv").query("split == 'val'")
+    paths = [str(data / "tens" / f"{p}_T0.npy") for p in coh.pid]
+    e = pd.DataFrame(step06.step03.embed(m, paths, torch.device("cpu")), columns=[f"img_{i}" for i in range(256)])
+    e.insert(0, "pid", coh.pid.to_numpy())
+    e.to_csv(data / "mri_embeddings_val.csv", index=False)
+    out = run(data, "chk", "--cbms-emb-csv", str(data / "mri_embeddings_val.csv"))
+    c = pd.read_csv(out / "cnn_check.csv")
+    assert c.n.iloc[0] == 60 and c.max_abs_diff.iloc[0] < 1e-5

@@ -54,7 +54,9 @@
 #     subtypes.csv       per model x subtype (test)
 #     calibration.csv    per model: quantile bins (test)
 #     predictions.csv    pid, split, subtype, pCR, one column per model
-#     cnn_check.csv      only with --cbms-img-csv: our CBMS CNN probabilities vs the CBMS df_img_{val,test}.csv
+#     cnn_check.csv      only with --cbms-emb-csv: our CBMS CNN probabilities vs the published head applied to the
+#                        CBMS mri_embeddings_{val,test}.csv (same CNN). NOT df_img_*.csv: those come from the SSL
+#                        model (ssl_results.py), not from A1
 #     config.json
 
 # %%
@@ -215,10 +217,17 @@ def cbms_cnn_probs(weights, tensors, pids, device):
     return pd.Series(out, index=pids)
 
 
-def check_cbms(ours, csvs):
+def check_cbms(ours, csvs, weights):
+    """Reference = sigmoid(head(embedding)) of the published CNN on the CBMS mri_embeddings_{val,test}.csv (computed
+    by CBMS B1 with this CNN and val_tf). Expected max |diff| ~1e-4 (CBMS ran with GPU TF32)."""
+    model = step03.load_cbms_cnn(weights, torch.device("cpu"))
+    cols = [f"img_{i}" for i in range(256)]
     rows = []
     for path in csvs:
-        ref = pd.read_csv(path).set_index("pid").p_img
+        e = pd.read_csv(path)
+        with torch.no_grad():
+            p = torch.sigmoid(model.head[1:](torch.tensor(e[cols].to_numpy(np.float32)))).view(-1).numpy()
+        ref = pd.Series(p.astype(float), index=e.pid)
         common = ref.index.intersection(ours.index)
         d = (ours[common] - ref[common]).abs()
         rows.append(dict(reference=os.path.basename(path), n=len(common), max_abs_diff=float(d.max()),
@@ -299,8 +308,9 @@ def main(argv=None):
     ap.add_argument("--control", required=True, help="step-05 run distilled from clinical_emb (ctrl_clinical_emb)")
     ap.add_argument("--tensors", required=True, help="folder with <pid>_T0.npy (02c)")
     ap.add_argument("--weights", required=True, help="CBMS CNN state_dict (weights.pt)")
-    ap.add_argument("--cbms-img-csv", nargs="*", default=[],
-                    help="optional CBMS df_img_{val,test}.csv to check our CBMS CNN probabilities against")
+    ap.add_argument("--cbms-emb-csv", nargs="*", default=[],
+                    help="optional CBMS mri_embeddings_{val,test}.csv: check our CBMS CNN probabilities against the "
+                         "published head applied to them (never df_img_*.csv: SSL model)")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--calibration-bins", type=int, default=5)
     ap.add_argument("--device", default="cpu")
@@ -359,8 +369,8 @@ def main(argv=None):
     cal.to_csv(os.path.join(out, "calibration.csv"), index=False)
     pd.concat([coh[["pid", "split", "subtype", "pCR"]], P.reset_index(drop=True)], axis=1).to_csv(
         os.path.join(out, "predictions.csv"), index=False)
-    if args.cbms_img_csv:
-        chk = check_cbms(cnn, args.cbms_img_csv)
+    if args.cbms_emb_csv:
+        chk = check_cbms(cnn, args.cbms_emb_csv, args.weights)
         chk.to_csv(os.path.join(out, "cnn_check.csv"), index=False)
         print("CBMS CNN probabilities vs CBMS CSVs:\n" + chk.to_string(index=False))
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),

@@ -5,7 +5,8 @@
 #     mkdir -p slurm/logs        # Slurm opens the log files before the script runs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/06_evaluate.sbatch
 # Optional: RUN_NAME (default final), SEED (bootstrap, default 0), COHORT, TEACHER, STUDENT, CONTROL, TENSORS,
-# WEIGHTS, CBMS_IMG (space-separated CBMS df_img_{val,test}.csv to check the CBMS CNN probabilities; optional),
+# WEIGHTS, CBMS_EMB (space-separated CBMS mri_embeddings_{val,test}.csv to check the CBMS CNN probabilities; optional;
+# never df_img_*.csv, which come from the SSL model),
 # REASON (text for --additional-run-reason: a second run under 06_evaluate is refused without it), EXTRA.
 # The conda environment is not activated: its python is called directly.
 #SBATCH --job-name=06_evaluate
@@ -34,7 +35,7 @@ for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$STUDENT/predi
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 CHECK=()
-[ -n "${CBMS_IMG:-}" ] && CHECK=(--cbms-img-csv $CBMS_IMG)
+[ -n "${CBMS_EMB:-}" ] && CHECK=(--cbms-emb-csv $CBMS_EMB)
 [ -n "${REASON:-}" ] && CHECK+=(--additional-run-reason "$REASON")
 "$PY" scripts/06_evaluate.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" \
     --tensors "$TENSORS" --weights "$WEIGHTS" --device cpu --run-name "${RUN_NAME:-final}" --seed "${SEED:-0}" \
