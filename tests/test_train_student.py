@@ -148,3 +148,27 @@ def test_teacher_prior_shift(data):
     assert cfg["teacher_prior"] == "shift" and cfg["prior_shift_logit"] == pytest.approx(0.0)  # 20/20 fake train
     cfg = json.loads((run(data, "n", "--teacher-prior", "none") / "config.json").read_text())
     assert cfg["p_teacher_mean_used"] == pytest.approx(cfg["p_teacher_mean_raw"])
+
+
+def test_epoch_log_stop_on_loss_min_epochs_and_reference(data):
+    import torch
+    from ispy2pcr.models.mri_cnn_model import A1_MRI_CNN
+    torch.manual_seed(0)
+    torch.save(A1_MRI_CNN(in_ch=9).state_dict(), data / "w.pt")
+    out = step05.main(["--cohort", str(data / "cohort.csv"), "--tensors", str(data / "tens"),
+                       "--teacher", str(data / "teacher"), "--results", str(data / "res"), "--run-name", "diag",
+                       "--lambdas", "0", "--seeds", "0", "--max-epochs", "6", "--patience", "1", "--min-epochs", "4",
+                       "--stop-metric", "loss", "--reference-weights", str(data / "w.pt"),
+                       "--init", "cbms", "--weights", str(data / "w.pt"), "--device", "cpu"])
+    d = data / "res" / "05_train_student" / "diag"
+    h = pd.read_csv(d / "history.csv")
+    for c in ("train_eval_bce", "train_auroc", "train_p_sd", "val_bce", "val_auroc", "val_p_sd"):
+        assert h[c].notna().all()
+    assert len(h) >= 4                                              # no stop before --min-epochs
+    r = pd.read_csv(d / "runs.csv").iloc[0]
+    assert r.best_epoch == h.val_bce.idxmin()                       # best epoch by val loss
+    assert r.best_val_auroc == pytest.approx(h.val_auroc[r.best_epoch])
+    ref = pd.read_csv(d / "reference.csv")
+    assert ref.val_auroc.between(0, 1).all()
+
+

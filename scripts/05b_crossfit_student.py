@@ -46,7 +46,9 @@ step05 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(step05)
 
 INHERITED = ["cohort", "tensors", "teacher", "teacher_feature_set", "t0_source", "temperature", "teacher_prior",
-             "init", "weights", "lr", "batch_size", "max_epochs", "patience", "lr_patience", "min_delta"]
+             "init", "weights", "lr", "batch_size", "max_epochs", "patience", "lr_patience", "min_delta",
+             "stop_metric", "min_epochs"]
+OLD_DEFAULTS = dict(stop_metric="auroc", min_epochs=0)      # step-05 runs made before these options existed
 
 
 # %%
@@ -66,7 +68,7 @@ def main(argv=None):
         scfg = json.load(f)
     if "selected_lambda" not in scfg:
         raise SystemExit(f"{args.student_run} has no selected_lambda: step 05 did not finish")
-    ns = SimpleNamespace(**{k: scfg[k] for k in INHERITED})
+    ns = SimpleNamespace(**{k: scfg[k] if k in scfg else OLD_DEFAULTS[k] for k in INHERITED})
     lambdas = args.lambdas or sorted({float(scfg["selected_lambda"]), 0.0})
     seeds = args.seeds or scfg["seeds"]
     torch.backends.cudnn.benchmark = False

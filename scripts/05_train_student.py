@@ -23,6 +23,10 @@
 # 60 epochs, ReduceLROnPlateau(max, factor 0.5, patience 10) and early stopping (patience 5, min delta 1e-4), both
 # on validation AUROC; the weights of the best validation epoch are kept.
 #
+# Diagnostic options (2026-12-24, rdlab: with the A1 recipe the val AUROC is flat ~0.56 and the best epoch is 0 for every
+# lambda): --stop-metric loss (val BCE against the labels; never the val teacher probabilities), --min-epochs N (no
+# early stopping before N epochs), larger --patience, --init cbms (fine-tune the published weights; lambda = 0 is then
+# "CBMS fine-tuned without teacher"). Defaults stay the A1 recipe until a fix is chosen on val, before any test.
 # Selection (validation only, as every step): epoch per run as above; lambda = best validation AUROC of the
 # seed ensemble (mean probability over --seeds), ties -> smallest lambda (less distillation). Validation metrics are
 # therefore optimistic. The final student of every lambda is the seed ensemble; per-seed predictions are kept so
@@ -45,7 +49,9 @@
 #         --teacher results/04_train_teacher/nested_cv --device cuda --run-name main
 # On rdlab: slurm/05_train_student.sbatch.
 # Outputs (results/05_train_student/<run_name>/, an existing run folder is refused):
-#     history.csv            lam, seed, epoch, lr, train loss (total, BCE, KD), val BCE, val AUROC
+#     history.csv            lam, seed, epoch, lr, train_loss/bce/kd (augmented training batches), and in eval mode
+#                            without augmentation: train_eval_bce, train_auroc, train_p_sd, val_bce, val_auroc, val_p_sd
+#     reference.csv          only with --reference-weights: val AUROC / BCE / SD of the published CBMS CNN (inference)
 #     runs.csv               lam, seed, best_epoch, best_val_auroc, epochs_run
 #     lambda_summary.csv     per lam (lambda): val AUROC of the seed ensemble [95 % CI], Brier, mean/SD over seeds of the
 #                            per-seed val AUROC, selected flag
@@ -198,8 +204,16 @@ def predict(model, x, device, batch_size=64):
     return torch.cat(out).numpy() if out else np.zeros(0, np.float32)
 
 
+def bce_np(y, p):
+    p = np.clip(np.asarray(p, float), P_CLIP, 1 - P_CLIP)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+
 def train_one(lam, seed, data, args, device):
-    """One student; returns (best state_dict, history rows, best epoch, best val AUROC)."""
+    """One student; returns (model at its best epoch, history rows, best epoch, val AUROC at the best epoch).
+    Best epoch / early stopping / LR plateau on --stop-metric (val AUROC, CBMS A1, or val BCE against the labels);
+    stopping is allowed only after --min-epochs epochs. Each epoch logs, in eval mode without augmentation, the BCE,
+    AUROC and SD of the predictions on train and on val (train_loss/bce/kd = the augmented training batches)."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -209,10 +223,13 @@ def train_one(lam, seed, data, args, device):
         model.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True), strict=True)
     model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=args.lr_patience)
+    use_loss = getattr(args, "stop_metric", "auroc") == "loss"
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min" if use_loss else "max", factor=0.5,
+                                                       patience=args.lr_patience)
     gen = torch.Generator().manual_seed(seed)
-    best, best_auc, best_epoch, bad, rows = None, -np.inf, -1, 0, []
-    yv = torch.from_numpy(y_val.astype(np.float32))
+    best, best_score, best_epoch, best_auc, bad, rows = None, -np.inf, -1, np.nan, 0, []
+    y_tr_np = y_tr.numpy()
+    min_epochs = getattr(args, "min_epochs", 0)
     for epoch in range(args.max_epochs):
         model.train()
         perm = torch.randperm(len(x_tr), generator=gen)
@@ -227,17 +244,19 @@ def train_one(lam, seed, data, args, device):
             opt.step()
             for k, v in zip(tot, (loss, bce, kd)):
                 tot[k] += v.item() * len(b)
-        p_val = predict(model, x_val, device)
-        auc = roc_auc_score(y_val, p_val)
-        val_bce = float(F.binary_cross_entropy(torch.from_numpy(p_val).clamp(P_CLIP, 1 - P_CLIP), yv))
+        p_val, p_tr = predict(model, x_val, device), predict(model, x_tr, device)
+        auc, val_bce = roc_auc_score(y_val, p_val), bce_np(y_val, p_val)
         rows.append(dict(lam=lam, seed=seed, epoch=epoch, lr=opt.param_groups[0]["lr"],
-                         **{f"train_{k}": v / len(x_tr) for k, v in tot.items()}, val_bce=val_bce, val_auroc=auc))
-        if auc > best_auc + args.min_delta:
-            best, best_auc, best_epoch, bad = copy.deepcopy(model.state_dict()), auc, epoch, 0
+                         **{f"train_{k}": v / len(x_tr) for k, v in tot.items()},
+                         train_eval_bce=bce_np(y_tr_np, p_tr), train_auroc=roc_auc_score(y_tr_np, p_tr),
+                         train_p_sd=float(np.std(p_tr)), val_bce=val_bce, val_auroc=auc, val_p_sd=float(np.std(p_val))))
+        score = -val_bce if use_loss else auc
+        if score > best_score + args.min_delta:
+            best, best_score, best_epoch, best_auc, bad = copy.deepcopy(model.state_dict()), score, epoch, auc, 0
         else:
             bad += 1
-        sched.step(auc)
-        if bad >= args.patience:
+        sched.step(val_bce if use_loss else auc)
+        if epoch + 1 >= min_epochs and bad >= args.patience:
             break
     model.load_state_dict(best)
     return model, rows, best_epoch, best_auc
@@ -278,6 +297,11 @@ def main(argv=None):
     ap.add_argument("--patience", type=int, default=5, help="early stopping on val AUROC (CBMS: 5)")
     ap.add_argument("--lr-patience", type=int, default=10, help="ReduceLROnPlateau patience (CBMS: 10)")
     ap.add_argument("--min-delta", type=float, default=1e-4)
+    ap.add_argument("--stop-metric", choices=["auroc", "loss"], default="auroc",
+                    help="best epoch / early stopping / LR plateau on val AUROC (CBMS A1) or val BCE")
+    ap.add_argument("--min-epochs", type=int, default=0, help="no early stopping before this many epochs")
+    ap.add_argument("--reference-weights",
+                    help="diagnostic: CBMS weights.pt; logs the val AUROC of the published CNN on these tensors")
     ap.add_argument("--device", default="auto", help="auto | cpu | cuda | cuda:N")
     ap.add_argument("--run-name", default="default")
     ap.add_argument("--results", default="results")
@@ -314,6 +338,15 @@ def main(argv=None):
         print("WARNING: the mean soft target differs from the train pCR rate by > 0.05: lambda > 0 changes the "
               "effective class balance, not only the information")
     y_val = val.set_index("pid").pCR.astype(int)
+    if args.reference_weights:          # inference only, val only
+        ref = A1_MRI_CNN(in_ch=9)
+        ref.load_state_dict(torch.load(args.reference_weights, map_location="cpu", weights_only=True), strict=True)
+        p_ref = predict(ref.to(device), x_val, device)
+        r = dict(model="cbms_published", val_auroc=roc_auc_score(y_val, p_ref), val_bce=bce_np(y_val.to_numpy(), p_ref),
+                 val_p_sd=float(np.std(p_ref)), val_p_min=float(p_ref.min()), val_p_max=float(p_ref.max()))
+        pd.DataFrame([r]).to_csv(os.path.join(out, "reference.csv"), index=False)
+        print("published CBMS CNN on these val tensors: " + ", ".join(f"{k} {v:.4f}" for k, v in r.items()
+                                                                       if k != "model"))
     data = (x_tr, torch.tensor(train.pCR.to_numpy(np.float32)), torch.tensor(train.p_teacher.to_numpy(np.float32)),
             x_val, y_val.to_numpy())
 

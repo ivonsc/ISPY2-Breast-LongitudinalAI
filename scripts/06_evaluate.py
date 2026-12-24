@@ -177,7 +177,7 @@ def load_teacher(run):
 
 
 SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr", "batch_size", "max_epochs",
-                 "patience", "lr_patience", "min_delta", "t0_source"]
+                 "patience", "lr_patience", "min_delta", "t0_source", "stop_metric", "min_epochs"]
 
 
 def load_student(run, teacher_run, feature_set, cohort_md5):
