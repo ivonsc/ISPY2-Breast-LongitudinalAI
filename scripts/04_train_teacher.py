@@ -16,13 +16,22 @@
 # independent of the slice rule; voi_fallback visits keep their real (small, possibly 0) FTV.
 #
 # Protocol (identical for every feature set):
-# - Imputation, scaling and PCA are inside the pipeline: fitted on train only (on the training folds in OOF).
-# - C: best validation AUROC of the model fitted on the whole train split (ties -> smallest C). A C at the edge
-#   of the grid is reported (c_at_edge).
-# - Train probabilities are OUT-OF-FOLD (stratified --folds, same folds for every set), the ones to distil from in
-#   step 05. Val and test probabilities come from the model fitted on the whole train split.
+# - Imputation, scaling and PCA are inside the pipeline, fitted only on the rows a model is trained on (train, a
+#   training fold or an inner training fold). Every input of the LR is standardised by the final StandardScaler
+#   (clinical, FTV, missing_Tk, PCA scores); the embedding is also standardised before the PCA.
+# - C (2026-12-24): inner stratified --folds CV on TRAIN only, mean held-out log-loss (unweighted, as decided; the LR
+#   is fitted at a balanced 50 % prior, so the score also carries a constant prior miscalibration), ties -> smallest
+#   C. Validation is not used for any choice: it is a held-out set, reported only. A C at either edge of the grid is
+#   flagged (c_at_edge "lower" / "upper").
+# - Train probabilities are OUT-OF-FOLD and NESTED (stratified --folds, same outer folds for every set): each outer
+#   fold chooses its own C by inner CV on its training part (oof_folds.csv), so no train probability comes from a C
+#   chosen with that patient. These are the targets distilled in step 05. Val and test probabilities come from the
+#   model fitted on the whole train split with the C chosen on the whole train split.
 # - The pCR of the test patients is discarded on reading; no test metric is computed (step 06 does it).
-# Caveats: validation metrics are optimistic (C was chosen there). The T0 embedding comes from the CBMS
+# - "full" is the teacher of step 05 (fixed before results); clinical_ftv is reported as an ablation, clinical and
+#   clinical_emb as baselines (column role).
+# Caveats: val AUROC and Brier are unbiased (val chooses nothing), but the val threshold metrics use a Youden
+# threshold chosen on val itself (optimistic). The T0 embedding comes from the CBMS
 # CNN, which was trained with the train labels, so OOF removes the leak of the teacher, not that of the CNN.
 # class_weight="balanced" shifts probabilities towards a 50 % prior. The univariate FTV AUROCs use train labels
 # only and are descriptive (no feature selection is made from them).
@@ -32,8 +41,8 @@
 #         --tensors $DATA_ROOT/tensors --run-name main      # --embeddings: default EMBEDDINGS (rdlab run emb_T0)
 # On rdlab: slurm/04_train_teacher.sbatch.
 # Outputs (results/04_train_teacher/<run_name>/):
-#     comparison.csv          one row per feature set x split (train_oof, val): AUROC [95 % CI], Brier, SD, C,
-#                             c_at_edge ("", "lower" or "upper")
+#     comparison.csv          one row per feature set x split (train_oof, val): role, AUROC [95 % CI], Brier, SD,
+#                             C, c_at_edge ("", "lower" or "upper"), oof_folds_at_edge (outer folds whose C is at an edge)
 #     An existing run folder is never reused (refused): every run writes a fresh <run_name>.
 #     ftv_univariate.csv      train AUROC of every FTV feature (patients where it is present)
 #     features.csv            FTV features per patient; ftv_t0_corrections.csv; config.json
@@ -43,7 +52,8 @@
 #                             for training, early stopping or lambda selection of the student.
 #                             Reject runs with allow_incomplete=true.
 #       predictions.csv       pid, split, fold (train), p_teacher, complete_visits (val and test for step 06)
-#       c_grid.csv            validation AUROC per C
+#       c_grid.csv            inner-CV log-loss (mean, SD) per C on the whole train split, selected flag
+#       oof_folds.csv         per outer fold: C chosen by its own inner CV, c_at_edge
 #       metrics.csv           train (OOF) and val: AUROC [95 % CI], Brier, SD of the probabilities (near 0 = useless
 #                             as soft targets); val also at its Youden threshold
 #       coefficients.csv      standardised coefficients of the final model; teacher.joblib
@@ -65,7 +75,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, roc_auc_score
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -81,6 +91,8 @@ FTV = (["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_logratio" for v in 
 MISSING = [f"missing_{v}" for v in LATER]
 FEATURE_SETS = {"clinical": (False, False), "clinical_emb": (True, False),     # name -> (embedding, FTV)
                 "clinical_ftv": (False, True), "full": (True, True)}
+ROLE = {"clinical": "baseline", "clinical_emb": "baseline", "clinical_ftv": "ablation",
+        "full": "teacher"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
 FTV_EPS = 0.01      # ml (~14 voxels of 0.6 x 0.6 x 2 mm), fixed a priori (2026-12-24) before seeing its effect
 MIN_SD = 0.05       # warning only
 C_GRID = [float(c) for c in np.logspace(-4, 4, 17)]
@@ -178,25 +190,42 @@ def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full"):
                          LogisticRegression(C=C, class_weight="balanced", max_iter=5000, random_state=seed))
 
 
-def choose_c(model, train, val, grid):
-    """Validation AUROC for every C (fitted on the whole train split); ties -> smallest C."""
+def c_edge(C, grid):
+    """'lower' / 'upper' if C is (numerically) the smallest / largest value of the grid, else ''."""
+    if len(grid) < 2:
+        return ""
+    return "lower" if np.isclose(C, min(grid), rtol=1e-9, atol=0) else (
+        "upper" if np.isclose(C, max(grid), rtol=1e-9, atol=0) else "")
+
+
+def choose_c(model, data, grid, folds, seed):
+    """Inner stratified CV on `data` only (train, or the training part of an outer fold): mean held-out log-loss
+    for every C, the whole pipeline refitted in each inner fold; smallest log-loss wins, ties -> smallest C."""
+    y = data.pCR.astype(int).to_numpy()
+    splits = list(StratifiedKFold(folds, shuffle=True, random_state=seed).split(data, y))
     rows = []
     for C in sorted(grid):
-        m = clone(model).set_params(logisticregression__C=C).fit(train, train.pCR.astype(int))
-        rows.append(dict(C=C, val_auroc=roc_auc_score(val.pCR.astype(int), m.predict_proba(val)[:, 1])))
+        m = clone(model).set_params(logisticregression__C=C)
+        losses = [log_loss(y[b], m.fit(data.iloc[a], y[a]).predict_proba(data.iloc[b])[:, 1], labels=[0, 1])
+                  for a, b in splits]
+        rows.append(dict(C=C, cv_logloss=float(np.mean(losses)), cv_logloss_sd=float(np.std(losses))))
     g = pd.DataFrame(rows)
-    g["selected"] = g.index == g.val_auroc.idxmax()
+    g["selected"] = g.index == g.cv_logloss.idxmin()        # idxmin: first minimum = smallest C on ties
     return float(g.C[g.selected].iloc[0]), g
 
 
-def oof_probabilities(model, train, folds, seed):
-    """Each train patient is predicted by a pipeline (imputer, scaler, PCA, LR) that never saw them."""
+def oof_probabilities(model, train, grid, folds, seed):
+    """Nested: each outer fold chooses its own C by inner CV on its training part, then predicts its held-out
+    patients with a pipeline (imputer, scalers, PCA, LR) that never saw them. Returns (p, fold, per-fold table)."""
     y = train.pCR.astype(int).to_numpy()
-    p, fold = np.full(len(train), np.nan), np.full(len(train), -1)
+    p, fold, rows = np.full(len(train), np.nan), np.full(len(train), -1), []
     for k, (a, b) in enumerate(StratifiedKFold(folds, shuffle=True, random_state=seed).split(train, y)):
-        p[b] = clone(model).fit(train.iloc[a], y[a]).predict_proba(train.iloc[b])[:, 1]
+        C, _ = choose_c(model, train.iloc[a], grid, folds, seed + 1)
+        p[b] = clone(model).set_params(logisticregression__C=C).fit(train.iloc[a], y[a]).predict_proba(
+            train.iloc[b])[:, 1]
         fold[b] = k
-    return p, fold
+        rows.append(dict(fold=k, n_fit=len(a), n_pred=len(b), C=C, c_at_edge=c_edge(C, grid)))
+    return p, fold, pd.DataFrame(rows)
 
 
 def metrics_row(name, y, p, seed):
@@ -226,11 +255,10 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     d = os.path.join(out, name)
     os.makedirs(d, exist_ok=True)
     model = make_model(emb_cols, args.pca_components, seed=args.seed, feature_set=name)
-    C, grid = choose_c(model, train, val, args.c_grid)
-    edge = ("" if len(args.c_grid) < 2 else "lower" if C == min(args.c_grid)
-            else "upper" if C == max(args.c_grid) else "")     # lower edge: often a flat val AUROC (ties -> smallest)
+    C, grid = choose_c(model, train, args.c_grid, args.folds, args.seed + 1)    # inner folds != outer folds
+    edge = c_edge(C, args.c_grid)
+    p_oof, fold, oof_c = oof_probabilities(model, train, args.c_grid, args.folds, args.seed)
     model.set_params(logisticregression__C=C)
-    p_oof, fold = oof_probabilities(model, train, args.folds, args.seed)
     model.fit(train, train.pCR.astype(int))
     p_val = model.predict_proba(val)[:, 1]
     pred = pd.concat([train.assign(p_teacher=p_oof, fold=fold), val.assign(p_teacher=p_val),
@@ -247,17 +275,21 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     pred.loc[pred.split == "train", ["pid", "fold", "p_teacher"]].to_csv(
         os.path.join(d, "targets_train.csv"), index=False)
     grid.to_csv(os.path.join(d, "c_grid.csv"), index=False)
+    oof_c.to_csv(os.path.join(d, "oof_folds.csv"), index=False)
     metrics.to_csv(os.path.join(d, "metrics.csv"), index=False)
     pd.DataFrame(dict(feature=model[:-1].get_feature_names_out(), coef=model[-1].coef_[0])).to_csv(
         os.path.join(d, "coefficients.csv"), index=False)
     joblib.dump(model, os.path.join(d, "teacher.joblib"))
-    cfg = dict(selected_C=C, c_at_edge=edge, n_features=len(model[-1].coef_[0]))
+    cfg = dict(selected_C=C, c_at_edge=edge, n_features=len(model[-1].coef_[0]), role=ROLE[name],
+               oof_fold_C=oof_c.C.tolist(), oof_fold_c_at_edge=oof_c.c_at_edge.tolist())
     if FEATURE_SETS[name][0]:
         cfg["pca_explained_variance"] = float(
             model[0].named_transformers_["emb"][-1].explained_variance_ratio_.sum())
     comp = metrics[["split", "n", "n_pcr", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "p_sd"]].copy()
     comp.insert(0, "feature_set", name)
+    comp.insert(1, "role", ROLE[name])
     comp["C"], comp["c_at_edge"], comp["n_features"] = C, edge, cfg["n_features"]
+    comp["oof_folds_at_edge"] = int((oof_c.c_at_edge != "").sum())
     return comp, cfg
 
 
@@ -324,12 +356,16 @@ def main(argv=None):
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
 
-    print(f"\ncomparison (C chosen on val AUROC, grid {min(args.c_grid):g}..{max(args.c_grid):g}; "
-          "val metrics are optimistic):")
+    print(f"\ncomparison (C by inner {args.folds}-fold CV log-loss on train, grid "
+          f"{min(args.c_grid):g}..{max(args.c_grid):g}; val is held out, not used for any choice):")
     print(comparison.round(3).to_string(index=False))
     for name, c in per_set.items():
         if c["c_at_edge"]:
             print(f"WARNING: {name}: selected C={c['selected_C']:g} is at the {c['c_at_edge']} edge of the grid")
+        n_edge = sum(e != "" for e in c["oof_fold_c_at_edge"])
+        if n_edge:
+            print(f"WARNING: {name}: {n_edge}/{len(c['oof_fold_C'])} outer folds chose a C at an edge of the grid "
+                  f"(fold C: {', '.join(f'{x:g}' for x in c['oof_fold_C'])})")
     low = comparison[(comparison.split == "train_oof") & (comparison.p_sd < MIN_SD)]
     for name, sd in zip(low.feature_set, low.p_sd):
         print(f"WARNING: {name}: SD of the train p_teacher = {sd:.3f}: almost constant, distilling it only pulls "

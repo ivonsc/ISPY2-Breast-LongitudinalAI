@@ -3,7 +3,7 @@
 # Launch from the repository root (relative paths: results/...):
 #     mkdir -p slurm/logs        # Slurm opens the log files before the script runs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/04_train_teacher.sbatch
-# Optional: RUN_NAME (default feature_sets; an existing run folder is refused), SEED (default 0), EMBEDDINGS (default the step-03 rdlab run emb_T0),
+# Optional: RUN_NAME (default nested_cv; an existing run folder is refused), SEED (default 0), EMBEDDINGS (default the step-03 rdlab run emb_T0),
 # COHORT, TENSORS, EXTRA (more arguments for the script, e.g. "--missing exclude").
 # The conda environment is not activated: its python is called directly (source does not work with --wrap).
 #SBATCH --job-name=04_teacher
@@ -28,5 +28,5 @@ for f in "$COHORT" "$EMBEDDINGS" "$TENSORS/tensors_index.csv" "$TENSORS/idc_mani
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 "$PY" scripts/04_train_teacher.py --cohort "$COHORT" --embeddings "$EMBEDDINGS" --tensors "$TENSORS" \
-    --run-name "${RUN_NAME:-feature_sets}" --seed "${SEED:-0}" ${EXTRA:-}
+    --run-name "${RUN_NAME:-nested_cv}" --seed "${SEED:-0}" ${EXTRA:-}
 echo "Done $(date)"

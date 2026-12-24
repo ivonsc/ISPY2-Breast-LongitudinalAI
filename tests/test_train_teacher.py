@@ -56,7 +56,7 @@ def run(root, name, *extra):
     step04.main(["--cohort", str(root / "cohort.csv"), "--embeddings", str(root / "emb.csv"), "--tensors",
                  str(root / "tens"), "--results", str(root / "res"), "--run-name", name,
                  "--expected-visits", str(n_visits(root)),
-                 "--c-grid", "0.001", "0.01", "0.1", *extra])
+                 "--c-grid", "0.001", "0.01", "0.1", "--folds", "3", *extra])     # 3 folds: fast nested CV
     return root / "res" / "04_train_teacher" / name
 
 
@@ -79,8 +79,8 @@ def test_outputs_and_no_test_metrics(data):
     m = pd.read_csv(out / "metrics.csv").set_index("split")
     assert list(m.index) == ["train_oof", "val"] and m.auroc["train_oof"] > 0.6
     g = pd.read_csv(out / "c_grid.csv")
-    assert g.selected.sum() == 1 and g.val_auroc[g.selected].item() == g.val_auroc.max()
-    assert m.auroc["val"] == pytest.approx(g.val_auroc.max())
+    assert g.selected.sum() == 1 and g.cv_logloss[g.selected].item() == g.cv_logloss.min()
+    assert "val_auroc" not in g                                     # val is never used to choose C
     cfg = json.load(open(top / "config.json"))
     assert cfg["feature_sets"]["full"]["selected_C"] == g.C[g.selected].item()
     coef = pd.read_csv(out / "coefficients.csv")
@@ -121,7 +121,10 @@ def test_train_probabilities_are_out_of_fold(data):
     p = pd.read_csv(out / "full" / "predictions.csv").set_index("pid")
     tr = df[df.split == "train"]
     f = tr.pid.map(p.fold)
-    C = json.load(open(out / "config.json"))["feature_sets"]["full"]["selected_C"]
+    folds = pd.read_csv(out / "full" / "oof_folds.csv").set_index("fold")
+    C = folds.C[2]                                                  # the C chosen inside outer fold 2 (nested)
+    C2, _ = step04.choose_c(step04.make_model(emb_cols, 10), tr[f != 2], [0.001, 0.01, 0.1], 3, 1)
+    assert C2 == C
     m = step04.make_model(emb_cols, 10, C).fit(tr[f != 2], tr.pCR[f != 2].astype(int))
     np.testing.assert_allclose(m.predict_proba(tr[f == 2])[:, 1], p.p_teacher[tr.pid[f == 2]], rtol=1e-6)
     in_sample = joblib.load(out / "full" / "teacher.joblib").predict_proba(tr)[:, 1]
@@ -219,9 +222,10 @@ def test_single_feature_set_and_edge_flag(data, capsys):
     edge = c.c_at_edge.fillna("").iloc[0]
     assert edge == {0.001: "lower", 0.1: "upper"}.get(c.C.iloc[0], "")
     assert ("clinical: selected C" in capsys.readouterr().out) == bool(edge)
-    # C so small that every C gives the same ranking -> tie -> smallest C -> lower edge, warned
+    # a 2-value grid: whatever is chosen is at an edge, and it is warned
     c = pd.read_csv(run(data, "b", "--feature-set", "clinical", "--c-grid", "1e-9", "1e-8") / "comparison.csv")
-    assert c.c_at_edge.iloc[0] == "lower" and "at the lower edge" in capsys.readouterr().out
+    e = c.c_at_edge.iloc[0]
+    assert e in ("lower", "upper") and f"at the {e} edge" in capsys.readouterr().out
     c = pd.read_csv(run(data, "c", "--feature-set", "clinical", "--c-grid", "1e-6") / "comparison.csv")
     assert c.c_at_edge.isna().all()                                 # a 1-value grid has no edge
 
@@ -270,3 +274,56 @@ def test_ok_visit_without_ftv_is_refused(data):
     idx.to_csv(p, index=False)
     with pytest.raises(SystemExit, match="without a valid ftv_ml"):
         run(data, "a")
+
+
+def test_c_edge_flags_both_ends():
+    grid = [float(c) for c in np.logspace(-4, 4, 17)]
+    assert step04.c_edge(1e-4, grid) == "lower" and step04.c_edge(1e4, grid) == "upper"
+    assert step04.c_edge(0.0001 * (1 + 1e-12), grid) == "lower"     # float noise from CSV / logspace
+    assert step04.c_edge(9999.999999999, grid) == "upper"
+    assert step04.c_edge(1.0, grid) == "" and step04.c_edge(1.0, [1.0]) == ""
+
+
+def test_validation_is_held_out(data):
+    """Val labels must not change C, the OOF targets or anything trained: only the reported val metrics."""
+    a = run(data, "a")
+    coh = pd.read_csv(data / "cohort.csv")
+    v = coh.split == "val"
+    coh.loc[v, "pCR"] = 1 - coh.loc[v, "pCR"]
+    coh.to_csv(data / "cohort.csv", index=False)
+    b = run(data, "b")
+    for fs in step04.FEATURE_SETS:
+        for f in ("c_grid.csv", "oof_folds.csv", "coefficients.csv", "targets_train.csv"):
+            assert (a / fs / f).read_text() == (b / fs / f).read_text()
+        pa, pb = (pd.read_csv(x / fs / "predictions.csv") for x in (a, b))
+        pd.testing.assert_frame_equal(pa, pb)
+
+
+def test_every_lr_input_is_standardised_on_its_training_rows(data):
+    out = run(data, "a")
+    args = type("A", (), dict(cohort=data / "cohort.csv", embeddings=data / "emb.csv", tensors=str(data / "tens"),
+                              allow_incomplete=False, missing="indicator", expected_visits=n_visits(data)))
+    df, emb_cols, _ = step04.load_data(args)
+    tr = df[df.split == "train"]
+    m = joblib.load(out / "full" / "teacher.joblib")
+    assert isinstance(m[1], step04.StandardScaler) and isinstance(m[0].named_transformers_["emb"][0],
+                                                                  step04.StandardScaler)
+    z = m[:-1].transform(tr)                                        # what the LR sees
+    assert z.shape[1] == 29
+    np.testing.assert_allclose(z.mean(0), 0, atol=1e-8)
+    sd = z.std(0)
+    assert np.all((np.abs(sd - 1) < 1e-6) | (sd < 1e-12))           # constant columns stay 0
+    # fitted on train only: on val the inputs are not exactly standardised
+    assert not np.allclose(m[:-1].transform(df[df.split == "val"]).mean(0), 0, atol=1e-3)
+
+
+def test_nested_oof_records_per_fold_c_and_roles(data):
+    out = run(data, "a")
+    f = pd.read_csv(out / "full" / "oof_folds.csv")
+    assert list(f.fold) == [0, 1, 2] and f.C.isin([0.001, 0.01, 0.1]).all()
+    assert f.n_fit.sum() == 2 * 120 and f.n_pred.sum() == 120
+    c = pd.read_csv(out / "comparison.csv")
+    assert c.groupby("feature_set").role.first().to_dict() == dict(
+        clinical="baseline", clinical_emb="baseline", clinical_ftv="ablation", full="teacher")
+    cfg = json.load(open(out / "config.json"))["feature_sets"]["full"]
+    assert cfg["oof_fold_C"] == f.C.tolist() and cfg["role"] == "teacher"
