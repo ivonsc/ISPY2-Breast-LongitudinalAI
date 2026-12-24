@@ -1,0 +1,42 @@
+#!/bin/bash
+# Step 06 (final evaluation on test, run ONCE) on rdlab, node101. CPU only, a few minutes.
+# Launch from the repository root (relative paths: results/...), after steps 04 (nested_cv) and 05 (main and
+# ctrl_clinical_emb) have finished:
+#     mkdir -p slurm/logs        # Slurm opens the log files before the script runs
+#     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/06_evaluate.sbatch
+# Optional: RUN_NAME (default final), SEED (bootstrap, default 0), COHORT, TEACHER, STUDENT, CONTROL, TENSORS,
+# WEIGHTS, CBMS_IMG (space-separated CBMS df_img_{val,test}.csv to check the CBMS CNN probabilities; optional),
+# REASON (text for --additional-run-reason: a second run under 06_evaluate is refused without it), EXTRA.
+# The conda environment is not activated: its python is called directly.
+#SBATCH --job-name=06_evaluate
+#SBATCH --nodelist=node101
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
+#SBATCH --time=01:00:00
+#SBATCH --output=slurm/logs/%x_%j.out
+#SBATCH --error=slurm/logs/%x_%j.err
+
+set -euo pipefail
+cd "${SLURM_SUBMIT_DIR:-.}"
+PY=~/miniforge3/envs/ispy2pcr/bin/python
+: "${DATA_ROOT:?set DATA_ROOT (folder with tensors/ and weights/)}"
+COHORT=${COHORT:-results/cohort/default/cohort.csv}
+TEACHER=${TEACHER:-results/04_train_teacher/nested_cv}
+STUDENT=${STUDENT:-results/05_train_student/main}
+CONTROL=${CONTROL:-results/05_train_student/ctrl_clinical_emb}
+TENSORS=${TENSORS:-$DATA_ROOT/tensors}
+WEIGHTS=${WEIGHTS:-$DATA_ROOT/weights/weights.pt}
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
+
+echo "Job ${SLURM_JOB_ID:-local} on $(hostname) | $(date) | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
+for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$STUDENT/predictions_ensemble.csv" \
+         "$CONTROL/config.json" "$CONTROL/predictions_ensemble.csv" "$WEIGHTS"; do
+    [ -f "$f" ] || { echo "missing $f"; exit 1; }
+done
+CHECK=()
+[ -n "${CBMS_IMG:-}" ] && CHECK=(--cbms-img-csv $CBMS_IMG)
+[ -n "${REASON:-}" ] && CHECK+=(--additional-run-reason "$REASON")
+"$PY" scripts/06_evaluate.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" \
+    --tensors "$TENSORS" --weights "$WEIGHTS" --device cpu --run-name "${RUN_NAME:-final}" --seed "${SEED:-0}" \
+    ${CHECK[@]+"${CHECK[@]}"} ${EXTRA:-}
+echo "Done $(date)"

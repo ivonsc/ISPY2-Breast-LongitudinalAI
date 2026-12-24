@@ -1,3 +1,390 @@
-"""06_evaluate — to be implemented (see README pipeline table)."""
+# %% [markdown]
+# # Step 6 — Final evaluation on test (run ONCE, with every model already chosen)
+#
+# Nothing is fitted or chosen on test. The models come from earlier steps:
+#   step 04 run (nested_cv): clinical LR, clinical + T0 CBMS embedding (PCA 10), full teacher; C by inner CV on train
+#   step 05 main run:        student ensemble at the lambda selected on val, and at lambda = 0 (ablation)
+#   step 05 control run:     student distilled from the clinical_emb teacher (no T1-T3), lambda selected on val
+#   CBMS CNN:                published weights (weights.pt), probabilities computed here on the T0 tensors
+#
+# Models (test rows of main_table.csv):
+#   a  clinical               clinical LR (step 04 "clinical")
+#   b  clinical_emb           clinical + CBMS embedding, PCA 10 (step 04 "clinical_emb")
+#   c  clinical+cnn_cbms      fusion of the clinical LR and the CBMS CNN
+#   d  clinical+student       fusion with the student at the selected lambda           (proposed model)
+#   e  clinical+student_l0    fusion with the student at lambda = 0                     (ablation: no teacher)
+#   f  clinical+student_ctrl  fusion with the control student (clinical_emb teacher)    (control: no T1-T3)
+#   g  teacher_full           step-04 full teacher: uses T1-T3 at test time -> upper bound, not deployable
+#   h  late_fusion_cbms       CBMS late fusion re-evaluated: a * p_clin + (1 - a) * p_cnn_cbms, a in 0..1 (101
+#                             values) by val AUROC (first maximum, as CBMS A2), p_clin = the clinical LR above.
+#                             p_clin is at the balanced 50 % prior and p_cnn at the train prior, so this alpha is
+#                             not comparable to the published CBMS alpha (it is a re-evaluation of the method)
+# Fusion (c-f), main analysis, decided 2026-12-24 BEFORE any test result: parameter-free,
+#   logit(p) = (logit(p_clin) + logit(p_cnn)) / 2 ; nothing fitted on val or test.
+# Sensitivity (c_val-f_val, fit="fitted on val"): second-level LR without penalty on [logit p_clin, logit p_cnn]
+#   fitted on the 99 val patients (as the CBMS alpha). Its val metrics are in-sample.
+# Supplementary (image only): cnn_cbms, student, student_l0, student_ctrl.
+# Threshold: Youden on val for every model, applied unchanged to test (and to every subtype).
+# Comparisons (comparisons.csv): paired DeLong + paired bootstrap CI of the AUROC difference for d vs c, e, f (also
+#   for the val-fitted versions); p-values not adjusted for multiplicity.
+# Subtypes (subtypes.csv): HRposHER2neg, HER2pos, TripleNeg from the cohort column `subtype` (step 01); descriptive,
+#   small n; AUROC is NaN when a subtype has a single class.
+# Calibration: calibration.csv (quantile bins) and, per model, the logistic recalibration slope and intercept
+#   (logit(P(y=1)) = intercept + slope * logit(p)), mean predicted vs observed rate. The clinical LR and the
+#   teachers were fitted with class_weight="balanced" (50 % prior), so their Brier / calibration reflect that
+#   prior; AUROC and the val-chosen threshold do not depend on it.
+#
+# Guards: the step-04 run must be nested-CV; the main student must use the "full" teacher and the control the
+# "clinical_emb" teacher of the SAME step-04 run, whose targets must be unchanged since (md5), with the same cohort
+# and tensors index (md5) and otherwise identical step-05 settings; every val/test patient must have every
+# prediction and an ok T0 row. Test is
+# evaluated once: an existing run folder is refused, and a second run under 06_evaluate needs
+# --additional-run-reason (written to config.json).
+#
+# Usage:
+#     python scripts/06_evaluate.py --cohort results/cohort/default/cohort.csv \
+#         --teacher results/04_train_teacher/nested_cv --student results/05_train_student/main \
+#         --control results/05_train_student/ctrl_clinical_emb --tensors $DATA_ROOT/tensors \
+#         --weights $DATA_ROOT/weights/weights.pt --run-name final
+# On rdlab: slurm/06_evaluate.sbatch.
+# Outputs (results/06_evaluate/<run_name>/):
+#     main_table.csv     per model: fit, val AUROC, test AUROC [95 % bootstrap CI], Brier, calibration, threshold
+#                        (val Youden) and test recall / specificity / precision / F1
+#     comparisons.csv    d vs c, e, f: AUROCs, difference, bootstrap CI, DeLong p
+#     subtypes.csv       per model x subtype (test)
+#     calibration.csv    per model: quantile bins (test)
+#     predictions.csv    pid, split, subtype, pCR, one column per model
+#     cnn_check.csv      only with --cbms-img-csv: our CBMS CNN probabilities vs the CBMS df_img_{val,test}.csv
+#     config.json
 
-raise NotImplementedError
+# %%
+import argparse
+import hashlib
+import importlib.util
+import inspect
+import json
+import os
+import random
+import sys
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, roc_auc_score
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from ispy2pcr.data.transformations import val_tf  # noqa: E402
+from ispy2pcr.eval.metrics import (bootstrap_ci, bootstrap_diff_ci, calibration_table, delong_test,  # noqa: E402
+                                   threshold_metrics, youden_threshold)
+
+_spec = importlib.util.spec_from_file_location("step03", os.path.join(ROOT, "scripts", "03_extract_embeddings.py"))
+step03 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(step03)
+
+P_CLIP = 1e-6
+SUBTYPES = ["HRposHER2neg", "HER2pos", "TripleNeg"]
+MODELS = [  # id, name, fit, description
+    ("a", "clinical", "train (C by inner CV)", "clinical LR"),
+    ("b", "clinical_emb", "train (C by inner CV)", "clinical + CBMS embedding (PCA 10)"),
+    ("c", "clinical+cnn_cbms", "parameter-free", "mean logit: clinical LR, CBMS CNN"),
+    ("d", "clinical+student", "parameter-free", "mean logit: clinical LR, student (selected lambda)"),
+    ("e", "clinical+student_l0", "parameter-free", "mean logit: clinical LR, student lambda = 0 (ablation)"),
+    ("f", "clinical+student_ctrl", "parameter-free", "mean logit: clinical LR, control student (clinical_emb)"),
+    ("g", "teacher_full", "train (C by inner CV)", "full teacher: uses T1-T3 at test (upper bound)"),
+    ("h", "late_fusion_cbms", "alpha on val", "CBMS late fusion a*p_clin + (1-a)*p_cnn, alpha by val AUROC"),
+    ("c_val", "clinical+cnn_cbms [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, CBMS CNN"),
+    ("d_val", "clinical+student [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, student"),
+    ("e_val", "clinical+student_l0 [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, student l=0"),
+    ("f_val", "clinical+student_ctrl [val-fit]", "fitted on val", "2nd-level LR on val: clinical LR, control"),
+    ("cnn_cbms", "cnn_cbms", "image only", "CBMS CNN alone (supplementary)"),
+    ("student", "student", "image only", "student alone, selected lambda (supplementary)"),
+    ("student_l0", "student_l0", "image only", "student alone, lambda = 0 (supplementary)"),
+    ("student_ctrl", "student_ctrl", "image only", "control student alone (supplementary)"),
+]
+COMPARISONS = [("d", "c"), ("d", "e"), ("d", "f"), ("d_val", "c_val"), ("d_val", "e_val"), ("d_val", "f_val")]
+
+
+# %%
+def logit(p):
+    p = np.clip(np.asarray(p, float), P_CLIP, 1 - P_CLIP)
+    return np.log(p / (1 - p))
+
+
+def sigmoid(z):
+    return 1 / (1 + np.exp(-np.asarray(z, float)))
+
+
+def unpenalised_lr():
+    """LogisticRegression without penalty: alpha=0 in scikit-learn >= 1.10, penalty=None before."""
+    if "alpha" in inspect.signature(LogisticRegression).parameters:
+        return LogisticRegression(alpha=0.0, max_iter=1000)
+    return LogisticRegression(penalty=None, max_iter=1000)
+
+
+def mean_logit(p1, p2):
+    """Parameter-free fusion: average of the two logits."""
+    return sigmoid((logit(p1) + logit(p2)) / 2)
+
+
+def fit_on_val(y_val, clin_val, cnn_val):
+    """Sensitivity: unpenalised LR on [logit p_clin, logit p_cnn] fitted on val. Returns a predict function."""
+    lr = unpenalised_lr().fit(np.c_[logit(clin_val), logit(cnn_val)], y_val)
+    return lambda c, n: lr.predict_proba(np.c_[logit(c), logit(n)])[:, 1]
+
+
+def best_alpha(y, p_clin, p_img, grid=np.linspace(0, 1, 101)):
+    """CBMS A2 find_best_alpha: first alpha with the highest val AUROC of a*p_clin + (1-a)*p_img."""
+    best_a, best_auc = 0.0, -1.0
+    for a in grid:
+        auc = roc_auc_score(y, a * p_clin + (1 - a) * p_img)
+        if auc > best_auc:
+            best_a, best_auc = float(a), auc
+    return best_a, best_auc
+
+
+def calibration_fit(y, p):
+    """Logistic recalibration logit(P(y=1)) = intercept + slope * logit(p) (slope 1 / intercept 0 = calibrated)."""
+    lr = unpenalised_lr().fit(logit(p)[:, None], y)
+    return float(lr.intercept_[0]), float(lr.coef_[0, 0])
+
+
+def md5(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def read_json(path):
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} not found")
+    with open(path) as f:
+        return json.load(f)
+
+
+# %%
+def load_teacher(run):
+    cfg = read_json(os.path.join(run, "config.json"))
+    out = {}
+    for fs in ("clinical", "clinical_emb", "full"):
+        if "oof_fold_C" not in cfg.get("feature_sets", {}).get(fs, {}):
+            raise SystemExit(f"{run}: feature set {fs} missing or not nested-CV (rerun step 04)")
+        p = pd.read_csv(os.path.join(run, fs, "predictions.csv"))
+        out[fs] = p[p.split.isin(["val", "test"])].set_index("pid").p_teacher
+    return out, cfg
+
+
+SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr", "batch_size", "max_epochs",
+                 "patience", "lr_patience", "min_delta", "t0_source"]
+
+
+def load_student(run, teacher_run, feature_set, cohort_md5):
+    """Seed-ensemble probabilities (val, test) at the selected lambda and at lambda = 0. The student must have been
+    distilled from THIS teacher run's current targets (md5) and trained on this cohort (md5)."""
+    cfg = read_json(os.path.join(run, "config.json"))
+    if "selected_lambda" not in cfg:
+        raise SystemExit(f"{run} has no selected_lambda: step 05 did not finish")
+    if cfg.get("teacher_feature_set") != feature_set:
+        raise SystemExit(f"{run} was distilled from '{cfg.get('teacher_feature_set')}', expected '{feature_set}'")
+    if os.path.realpath(cfg["teacher"]) != os.path.realpath(teacher_run):
+        raise SystemExit(f"{run} used the teacher run {cfg['teacher']}, not {teacher_run}")
+    targets = os.path.join(teacher_run, feature_set, "targets_train.csv")
+    if md5(targets) != cfg.get("md5", {}).get("teacher_targets"):
+        raise SystemExit(f"{targets} changed after {run} was trained (md5): step 04 was rerun? rerun step 05")
+    if cohort_md5 != cfg["md5"].get("cohort"):
+        raise SystemExit(f"--cohort is not the cohort {run} was trained with (md5)")
+    e = pd.read_csv(os.path.join(run, "predictions_ensemble.csv"))
+    lam = float(cfg["selected_lambda"])
+    get = {}
+    for name, value in (("selected", lam), ("l0", 0.0)):
+        g = e[np.isclose(e.lam, value)]
+        if g.empty:
+            raise SystemExit(f"{run}: no predictions for lambda = {value:g}")
+        get[name] = g.set_index("pid").p_student
+    return get, cfg
+
+
+def cbms_cnn_probs(weights, tensors, pids, device):
+    """Probabilities of the published CBMS CNN on the T0 tensors (val_tf, as CBMS evaluated val/test)."""
+    model = step03.load_cbms_cnn(weights, device)
+    out = []
+    with torch.no_grad():
+        for pid in pids:
+            x = np.load(os.path.join(tensors, f"{pid}_T0.npy")).astype(np.float32)
+            out.append(float(torch.sigmoid(model(val_tf(torch.from_numpy(x))[None].to(device))).item()))
+    return pd.Series(out, index=pids)
+
+
+def check_cbms(ours, csvs):
+    rows = []
+    for path in csvs:
+        ref = pd.read_csv(path).set_index("pid").p_img
+        common = ref.index.intersection(ours.index)
+        d = (ours[common] - ref[common]).abs()
+        rows.append(dict(reference=os.path.basename(path), n=len(common), max_abs_diff=float(d.max()),
+                         r=float(np.corrcoef(ours[common], ref[common])[0, 1]) if len(common) > 1 else np.nan))
+    return pd.DataFrame(rows)
+
+
+# %%
+def build_predictions(coh, teacher, student, control, cnn, y_val):
+    """Every model's probabilities for val and test patients (DataFrame indexed by pid)."""
+    pids = coh.pid.tolist()
+    P = pd.DataFrame(index=pids)
+    for name, s in (("clinical", teacher["clinical"]), ("clinical_emb", teacher["clinical_emb"]),
+                    ("teacher_full", teacher["full"]), ("cnn_cbms", cnn), ("student", student["selected"]),
+                    ("student_l0", student["l0"]), ("student_ctrl", control["selected"])):
+        missing = set(pids) - set(s.index)
+        if missing:
+            raise SystemExit(f"{name}: no prediction for {len(missing)} val/test patients, e.g. {sorted(missing)[:3]}")
+        P[name] = s.reindex(pids).to_numpy(float)
+    val = (coh.split == "val").to_numpy()
+    fits = {}
+    for mid, img in (("c", "cnn_cbms"), ("d", "student"), ("e", "student_l0"), ("f", "student_ctrl")):
+        name = dict((m[0], m[1]) for m in MODELS)[mid]
+        P[name] = mean_logit(P.clinical, P[img])
+        f = fit_on_val(y_val, P.clinical[val], P[img][val])
+        P[name + " [val-fit]"] = f(P.clinical, P[img])
+    a, auc = best_alpha(y_val, P.clinical[val].to_numpy(), P.cnn_cbms[val].to_numpy())
+    P["late_fusion_cbms"] = a * P.clinical + (1 - a) * P.cnn_cbms
+    fits["late_fusion_alpha"], fits["late_fusion_val_auroc"] = a, auc
+    return P, fits
+
+
+def evaluate(P, coh, args):
+    val, test = (coh.split == "val").to_numpy(), (coh.split == "test").to_numpy()
+    y = coh.pCR.astype(int).to_numpy()
+    rows, cal, sub = [], [], []
+    for mid, name, fit, desc in MODELS:
+        p = P[name].to_numpy()
+        thr = youden_threshold(y[val], p[val])
+        yt, pt = y[test], p[test]
+        lo, hi = bootstrap_ci(yt, pt, n_boot=args.n_boot, seed=args.seed)
+        ci, cs = calibration_fit(yt, pt)
+        rows.append(dict(id=mid, model=name, fit=fit, description=desc, uses_T1_T3=mid == "g",
+                         val_auroc=roc_auc_score(y[val], p[val]), n_test=len(yt), n_pcr_test=int(yt.sum()),
+                         auroc=roc_auc_score(yt, pt), auroc_ci_low=lo, auroc_ci_high=hi,
+                         brier=brier_score_loss(yt, pt), calib_intercept=ci, calib_slope=cs,
+                         mean_predicted=float(pt.mean()), observed_rate=float(yt.mean()),
+                         **threshold_metrics(yt, pt, thr)))
+        c = calibration_table(yt, pt, n_bins=args.calibration_bins)
+        cal.append(c.assign(id=mid, model=name, bin=range(len(c))))
+        for s in SUBTYPES:
+            m = test & (coh.subtype == s).to_numpy()
+            ys, ps = y[m], p[m]
+            both = 0 < ys.sum() < len(ys)
+            lo_s, hi_s = bootstrap_ci(ys, ps, n_boot=args.n_boot, seed=args.seed) if both else (np.nan, np.nan)
+            sub.append(dict(id=mid, model=name, subtype=s, n=int(m.sum()), n_pcr=int(ys.sum()),
+                            auroc=roc_auc_score(ys, ps) if both else np.nan, auroc_ci_low=lo_s, auroc_ci_high=hi_s,
+                            brier=brier_score_loss(ys, ps) if len(ys) else np.nan,
+                            **(threshold_metrics(ys, ps, thr) if len(ys) else {})))
+    names = {m[0]: m[1] for m in MODELS}
+    comp = []
+    for a, b in COMPARISONS:
+        pa, pb = P[names[a]].to_numpy()[test], P[names[b]].to_numpy()[test]
+        auc_a, auc_b, pval = delong_test(y[test], pa, pb)
+        lo, hi = bootstrap_diff_ci(y[test], pa, pb, n_boot=args.n_boot, seed=args.seed)
+        comp.append(dict(model_a=names[a], model_b=names[b], id_a=a, id_b=b, auroc_a=auc_a, auroc_b=auc_b,
+                         diff=auc_a - auc_b, diff_ci_low=lo, diff_ci_high=hi, delong_p=pval))
+    cal = pd.concat(cal, ignore_index=True)[["id", "model", "bin", "mean_predicted", "observed_rate"]]
+    return pd.DataFrame(rows), pd.DataFrame(comp), pd.DataFrame(sub), cal
+
+
+# %%
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
+    ap.add_argument("--teacher", required=True, help="step-04 run folder (nested_cv)")
+    ap.add_argument("--student", required=True, help="step-05 run distilled from the full teacher (main)")
+    ap.add_argument("--control", required=True, help="step-05 run distilled from clinical_emb (ctrl_clinical_emb)")
+    ap.add_argument("--tensors", required=True, help="folder with <pid>_T0.npy (02c)")
+    ap.add_argument("--weights", required=True, help="CBMS CNN state_dict (weights.pt)")
+    ap.add_argument("--cbms-img-csv", nargs="*", default=[],
+                    help="optional CBMS df_img_{val,test}.csv to check our CBMS CNN probabilities against")
+    ap.add_argument("--n-boot", type=int, default=2000)
+    ap.add_argument("--calibration-bins", type=int, default=5)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--additional-run-reason", default="",
+                    help="required if another step-06 run already exists (test is evaluated once)")
+    ap.add_argument("--run-name", default="final")
+    ap.add_argument("--results", default="results")
+    ap.add_argument("--seed", type=int, default=0, help="bootstrap seed")
+    args = ap.parse_args(argv)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    base = os.path.join(args.results, "06_evaluate")
+    out = os.path.join(base, args.run_name)
+    if os.path.exists(out):
+        raise SystemExit(f"{out} already exists: test is evaluated once")
+    others = sorted(os.listdir(base)) if os.path.isdir(base) else []
+    if others and not args.additional_run_reason:
+        raise SystemExit(f"step 06 already ran ({', '.join(others)}): test is evaluated once. If a new run is "
+                         "unavoidable (e.g. a bug), give --additional-run-reason; it is recorded in config.json")
+
+    coh = pd.read_csv(args.cohort)
+    coh = coh[(coh.cohort == "ISPY2") & coh.split.isin(["val", "test"])].reset_index(drop=True)
+    if coh.pid.duplicated().any() or coh.pCR.isna().any():
+        raise SystemExit("duplicated pids or missing pCR among val/test patients")
+    y_val = coh.pCR[coh.split == "val"].astype(int).to_numpy()
+
+    teacher, tcfg = load_teacher(args.teacher)
+    cohort_md5 = md5(args.cohort)
+    student, scfg = load_student(args.student, args.teacher, "full", cohort_md5)
+    control, ccfg = load_student(args.control, args.teacher, "clinical_emb", cohort_md5)
+    diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
+    if diff or scfg["md5"].get("index") != ccfg["md5"].get("index"):
+        raise SystemExit(f"main and control students differ in more than the teacher: {diff or ['tensors index']}")
+    index_path = os.path.join(args.tensors, "tensors_index.csv")
+    if md5(index_path) != scfg["md5"].get("index"):
+        raise SystemExit(f"{index_path} is not the index the students were trained with (md5)")
+    index = pd.read_csv(index_path)
+    ok = index[(index.visit == "T0") & (index.status == "ok")]
+    if scfg.get("t0_source"):
+        ok = ok[ok.source == scfg["t0_source"]]
+    missing = sorted(set(coh.pid) - set(ok.pid))
+    if missing:
+        raise SystemExit(f"{len(missing)} val/test patients without an ok T0 row in the index, e.g. {missing[:3]}")
+    if float(scfg["selected_lambda"]) == 0:
+        print("WARNING: the selected lambda is 0: (d) equals (e), their comparison is empty (DeLong p = 1)")
+    cnn = cbms_cnn_probs(args.weights, args.tensors, coh.pid.tolist(), step03.resolve_device(args.device))
+    P, fits = build_predictions(coh, teacher, student, control, cnn, y_val)
+    main_t, comp, sub, cal = evaluate(P, coh, args)
+
+    os.makedirs(out)
+    main_t.to_csv(os.path.join(out, "main_table.csv"), index=False)
+    comp.to_csv(os.path.join(out, "comparisons.csv"), index=False)
+    sub.to_csv(os.path.join(out, "subtypes.csv"), index=False)
+    cal.to_csv(os.path.join(out, "calibration.csv"), index=False)
+    pd.concat([coh[["pid", "split", "subtype", "pCR"]], P.reset_index(drop=True)], axis=1).to_csv(
+        os.path.join(out, "predictions.csv"), index=False)
+    if args.cbms_img_csv:
+        chk = check_cbms(cnn, args.cbms_img_csv)
+        chk.to_csv(os.path.join(out, "cnn_check.csv"), index=False)
+        print("CBMS CNN probabilities vs CBMS CSVs:\n" + chk.to_string(index=False))
+    cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
+               test=int((coh.split == "test").sum())),
+               student_selected_lambda=scfg["selected_lambda"], control_selected_lambda=ccfg["selected_lambda"],
+               teacher_C={fs: tcfg["feature_sets"][fs]["selected_C"] for fs in ("clinical", "clinical_emb", "full")},
+               torch=torch.__version__, md5=dict(
+                   cohort=cohort_md5, weights=md5(args.weights), index=md5(index_path),
+                   **{f"teacher_{fs}": md5(os.path.join(args.teacher, fs, "predictions.csv"))
+                      for fs in ("clinical", "clinical_emb", "full")},
+                   student=md5(os.path.join(args.student, "predictions_ensemble.csv")),
+                   control=md5(os.path.join(args.control, "predictions_ensemble.csv"))))
+    with open(os.path.join(out, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=2)
+
+    cols = ["id", "model", "fit", "val_auroc", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "calib_slope",
+            "threshold", "recall_pcr", "specificity", "precision_pcr", "f1_pcr"]
+    print(f"\ntest (n={len(coh[coh.split == 'test'])}); lambda student {scfg['selected_lambda']:g}, control "
+          f"{ccfg['selected_lambda']:g}; late-fusion alpha {fits['late_fusion_alpha']:.2f}")
+    print(main_t[cols].round(3).to_string(index=False))
+    print("\npaired comparisons (DeLong, unadjusted):\n" + comp.round(4).to_string(index=False))
+    print(f"-> {out}")
+    return main_t
+
+
+if __name__ == "__main__":
+    main()
