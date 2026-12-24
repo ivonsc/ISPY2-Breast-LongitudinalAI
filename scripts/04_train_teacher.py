@@ -89,10 +89,11 @@ LATER = ["T1", "T2", "T3"]
 FTV = (["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_logratio" for v in LATER]
        + [f"FTV_{v}_reduction" for v in LATER])
 MISSING = [f"missing_{v}" for v in LATER]
+KIN_SET = "full_kin"    # teacher-v2 ablation (--kinetic, step 04b): full + kinetic features T0-T3 and flags
 FEATURE_SETS = {"clinical": (False, False), "clinical_emb": (True, False),     # name -> (embedding, FTV)
                 "clinical_ftv": (False, True), "full": (True, True)}
 ROLE = {"clinical": "baseline", "clinical_emb": "baseline", "clinical_ftv": "ablation",
-        "full": "teacher"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
+        "full": "teacher", "full_kin": "ablation"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
 FTV_EPS = 0.01      # ml (~14 voxels of 0.6 x 0.6 x 2 mm), fixed a priori (2026-12-24) before seeing its effect
 MIN_SD = 0.05       # warning only
 C_GRID = [float(c) for c in np.logspace(-4, 4, 17)]
@@ -174,8 +175,9 @@ def load_data(args):
     return df, emb_cols, stream
 
 
-def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full"):
-    use_emb, use_ftv = FEATURE_SETS[feature_set]
+def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full", kin_cols=None):
+    use_kin = feature_set == KIN_SET
+    use_emb, use_ftv = (True, True) if use_kin else FEATURE_SETS[feature_set]
 
     def imp(strategy):      # keep_empty_features: a fold where nobody has a visit keeps its column
         return SimpleImputer(strategy=strategy, keep_empty_features=True)
@@ -183,6 +185,10 @@ def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full"):
              ("num", imp("median"), [c for c in CLIN if c != "menopause"] + (FTV if use_ftv else []))]
     if use_ftv:
         parts.append(("miss", "passthrough", MISSING))
+    if use_kin:
+        num, flags = kin_cols
+        parts.append(("kin", imp("median"), num))
+        parts.append(("kinflags", "passthrough", flags))
     if use_emb:
         parts.append(("emb", make_pipeline(StandardScaler(), PCA(n_pca, svd_solver="full")), emb_cols))
     pre = ColumnTransformer(parts, verbose_feature_names_out=False)
@@ -254,7 +260,8 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     """Same protocol for every feature set; writes <out>/<name>/ and returns (comparison rows, config)."""
     d = os.path.join(out, name)
     os.makedirs(d, exist_ok=True)
-    model = make_model(emb_cols, args.pca_components, seed=args.seed, feature_set=name)
+    model = make_model(emb_cols, args.pca_components, seed=args.seed, feature_set=name,
+                       kin_cols=getattr(args, "kin_cols", None))
     C, grid = choose_c(model, train, args.c_grid, args.folds, args.seed + 1)    # inner folds != outer folds
     edge = c_edge(C, args.c_grid)
     p_oof, fold, oof_c = oof_probabilities(model, train, args.c_grid, args.folds, args.seed)
@@ -282,7 +289,7 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     joblib.dump(model, os.path.join(d, "teacher.joblib"))
     cfg = dict(selected_C=C, c_at_edge=edge, n_features=len(model[-1].coef_[0]), role=ROLE[name],
                oof_fold_C=oof_c.C.tolist(), oof_fold_c_at_edge=oof_c.c_at_edge.tolist())
-    if FEATURE_SETS[name][0]:
+    if name == KIN_SET or FEATURE_SETS[name][0]:
         cfg["pca_explained_variance"] = float(
             model[0].named_transformers_["emb"][-1].explained_variance_ratio_.sum())
     comp = metrics[["split", "n", "n_pcr", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "p_sd"]].copy()
@@ -299,7 +306,8 @@ def main(argv=None):
     ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
     ap.add_argument("--embeddings", default=EMBEDDINGS, help="embeddings_T0.csv of step 03 (default %(default)s)")
     ap.add_argument("--tensors", required=True, help="folder with tensors_index.csv and idc_manifest.csv (00c)")
-    ap.add_argument("--feature-set", choices=[*FEATURE_SETS, "all"], default="all",
+    ap.add_argument("--kinetic", help="kinetic_features.csv of step 04b: adds the ablation feature set full_kin")
+    ap.add_argument("--feature-set", choices=[*FEATURE_SETS, KIN_SET, "all"], default="all",
                     help="one feature set, or all four with the same protocol (default)")
     ap.add_argument("--pca-components", type=int, default=10,
                     help="fixed a priori (no label used; 77%% of the embedding variance on rdlab)")
@@ -320,8 +328,21 @@ def main(argv=None):
     random.seed(args.seed)
     np.random.seed(args.seed)
     sets = list(FEATURE_SETS) if args.feature_set == "all" else [args.feature_set]
+    if args.kinetic:
+        sets.append(KIN_SET)
+    elif args.feature_set == KIN_SET:
+        raise SystemExit(f"--feature-set {KIN_SET} needs --kinetic")
 
     df, emb_cols, (problems, n_manifest) = load_data(args)
+    if args.kinetic:
+        kin = pd.read_csv(args.kinetic)
+        flags = [c for c in kin if c.startswith(("voi_fallback_", "clamped_", "kin_nan_"))]
+        num = [c for c in kin if c != "pid" and c not in flags and not c.startswith("missing_")]
+        mism = df.merge(kin[["pid"] + [f"missing_{v}" for v in LATER]], on="pid", suffixes=("", "_kin"))
+        if len(mism) != len(df) or any((mism[f"missing_{v}"] != mism[f"missing_{v}_kin"]).any() for v in LATER):
+            raise SystemExit(f"{args.kinetic}: patients or absent visits differ from this run's data")
+        df = df.merge(kin[["pid"] + num + flags], on="pid", validate="1:1")
+        args.kin_cols = (num, flags)
     train, val, test = (df[df.split == s].reset_index(drop=True) for s in ("train", "val", "test"))
     print(f"patients: train {len(train)}, val {len(val)}, test {len(test)} (no test metric is computed)")
     print("absent visits: " + ", ".join(f"{v} {int(df[f'missing_{v}'].sum())}" for v in LATER))
@@ -351,7 +372,7 @@ def main(argv=None):
     cfg = dict(vars(args), feature_sets=per_set, n=dict(train=len(train), val=len(val), test=len(test)),
                manifest_visits=n_manifest, stream_problems=problems,
                sklearn=sklearn.__version__, md5={k: md5(p) for k, p in dict(
-                   cohort=args.cohort, embeddings=args.embeddings,
+                   cohort=args.cohort, embeddings=args.embeddings, **({"kinetic": args.kinetic} if args.kinetic else {}),
                    index=os.path.join(args.tensors, "tensors_index.csv")).items()})
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
