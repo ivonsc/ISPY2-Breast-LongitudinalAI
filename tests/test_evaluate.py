@@ -256,3 +256,17 @@ def test_teacher_cohort_mismatch_refused(data):
     (data / "teacher" / "config.json").write_text(json.dumps(t))
     with pytest.raises(SystemExit, match="step-04 run"):
         run(data, "h")
+
+
+def test_teacher_v2_row(data):
+    v2 = data / "v2"
+    (v2 / "longitudinal").mkdir(parents=True)
+    coh = pd.read_csv(data / "cohort.csv")
+    vt = coh[coh.split.isin(["val", "test"])]
+    pd.DataFrame(dict(pid=vt.pid, split=vt.split, fold=pd.NA, p_teacher=np.linspace(.1, .9, len(vt)))).to_csv(
+        v2 / "longitudinal" / "predictions.csv", index=False)
+    (v2 / "config.json").write_text(json.dumps(dict(md5=dict(cohort=step06.md5(data / "cohort.csv")))))
+    out = run(data, "v2", "--teacher-v2", str(v2))
+    m = pd.read_csv(out / "main_table.csv")
+    assert list(m.id[:9]) == ["a", "b", "c", "d", "e", "f", "g", "g2", "h"]
+    assert m.set_index("id").uses_T1_T3["g2"]

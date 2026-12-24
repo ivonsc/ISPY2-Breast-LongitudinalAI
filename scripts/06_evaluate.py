@@ -107,6 +107,8 @@ MODELS = [  # id, name, fit, description
     ("student_l0", "student_l0", "image only", "student alone, lambda = 0 (supplementary)"),
     ("student_ctrl", "student_ctrl", "image only", "control student alone (supplementary)"),
 ]
+G2 = ("g2", "teacher_v2", "train (fixed schedule)", "longitudinal CNN teacher (04c): uses T1-T3 at test "
+      "(model during treatment / upper bound)")
 COMPARISONS = [("d", "c"), ("d", "e"), ("d", "f"), ("d_val", "c_val"), ("d_val", "e_val"), ("d_val", "f_val")]
 
 
@@ -276,7 +278,7 @@ def evaluate(P, coh, args, models=None):
         yt, pt = y[test], p[test]
         lo, hi = bootstrap_ci(yt, pt, n_boot=args.n_boot, seed=args.seed)
         ci, cs = calibration_fit(yt, pt)
-        rows.append(dict(id=mid, model=name, fit=fit, description=desc, uses_T1_T3=mid == "g",
+        rows.append(dict(id=mid, model=name, fit=fit, description=desc, uses_T1_T3=mid in ("g", "g2"),
                          val_auroc=roc_auc_score(y[val], p[val]), n_test=len(yt), n_pcr_test=int(yt.sum()),
                          auroc=roc_auc_score(yt, pt), auroc_ci_low=lo, auroc_ci_high=hi,
                          brier=brier_score_loss(yt, pt), calib_intercept=ci, calib_slope=cs,
@@ -320,6 +322,10 @@ def main(argv=None):
     ap.add_argument("--expected-cbms-val-auroc", type=float, default=None,
                     help="stop (before any test metric) if the CBMS CNN val AUROC differs by > 0.002 (rdlab: 0.5592)")
     ap.add_argument("--l0-tol", type=float, default=1e-4, help="warning tolerance, main vs control at lambda = 0")
+    ap.add_argument("--student-teacher", help="teacher run of the students if not --teacher (e.g. the 04c v2 run)")
+    ap.add_argument("--main-fs", default="full", help="teacher feature set of --student (v2: longitudinal)")
+    ap.add_argument("--control-fs", default="clinical_emb", help="teacher feature set of --control (v2: t0_only)")
+    ap.add_argument("--teacher-v2", help="optional 04c run: adds row g2 (longitudinal CNN, uses T1-T3)")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--calibration-bins", type=int, default=5)
     ap.add_argument("--device", default="cpu")
@@ -350,8 +356,18 @@ def main(argv=None):
 
     teacher, tcfg = load_teacher(args.teacher)
     cohort_md5 = md5(args.cohort)
-    student, scfg = load_student(args.student, args.teacher, "full", cohort_md5)
-    control, ccfg = load_student(args.control, args.teacher, "clinical_emb", cohort_md5)
+    st_teacher = args.student_teacher or args.teacher
+    student, scfg = load_student(args.student, st_teacher, args.main_fs, cohort_md5)
+    control, ccfg = load_student(args.control, st_teacher, args.control_fs, cohort_md5)
+    models = list(MODELS)
+    v2 = None
+    if args.teacher_v2:
+        v2cfg = read_json(os.path.join(args.teacher_v2, "config.json"))
+        if v2cfg.get("md5", {}).get("cohort") != cohort_md5:
+            raise SystemExit(f"--cohort is not the cohort {args.teacher_v2} was trained with (md5)")
+        pv = pd.read_csv(os.path.join(args.teacher_v2, "longitudinal", "predictions.csv"))
+        v2 = pv[pv.split.isin(["val", "test"])].set_index("pid").p_teacher
+        models.insert([m[0] for m in models].index("g") + 1, G2)
     diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
     diff += [f"md5 {k}" for k in SAME_MD5 if scfg["md5"].get(k) != ccfg["md5"].get(k)]
     if diff:
@@ -395,14 +411,19 @@ def main(argv=None):
         if (chk.max_abs_diff > 1e-3).any() or chk.n.eq(0).any():
             raise SystemExit("our CBMS CNN probabilities do not match the CBMS CSVs: nothing written")
     P, fits = build_predictions(coh, teacher, student, control, cnn, y_val)
-    main_t, comp, sub, cal = evaluate(P, coh, args)
+    if v2 is not None:
+        miss = set(coh.pid) - set(v2.index)
+        if miss:
+            raise SystemExit(f"teacher_v2: no prediction for {len(miss)} val/test patients")
+        P["teacher_v2"] = v2.reindex(coh.pid).to_numpy(float)
+    main_t, comp, sub, cal = evaluate(P, coh, args, models=models)
 
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
                test=int((coh.split == "test").sum())), cbms_cnn_val_auroc=cnn_val_auroc,
                lambda0_main_vs_control_max_abs_diff=float(l0),
                student_selected_lambda=scfg["selected_lambda"], control_selected_lambda=ccfg["selected_lambda"],
                student_arch=scfg.get("arch", "cbmscnn"), student_recipe=scfg.get("recipe"),
-               student_roi_size=scfg.get("roi_size"),
+               student_roi_size=scfg.get("roi_size"), student_teacher=st_teacher,
                teacher_C={fs: tcfg["feature_sets"][fs]["selected_C"] for fs in ("clinical", "clinical_emb", "full")},
                torch=torch.__version__, md5=dict(
                    cohort=cohort_md5, weights=md5(args.weights), index=md5(index_path),
