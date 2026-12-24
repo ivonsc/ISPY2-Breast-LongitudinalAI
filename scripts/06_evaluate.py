@@ -3,9 +3,11 @@
 #
 # Nothing is fitted or chosen on test. The models come from earlier steps:
 #   step 04 run (nested_cv): clinical LR, clinical + T0 CBMS embedding (PCA 10), full teacher; C by inner CV on train
-#   step 05 main run:        student ensemble at the lambda selected on val, and at lambda = 0 (ablation)
+#   step 05 main run:        student ensemble at the lambda selected on val, and at lambda = 0 (ablation); the
+#                            student is the ResNet18 on the 128-px T0 tumour ROI with the 05c recipe (2026-12-24)
 #   step 05 control run:     student distilled from the clinical_emb teacher (no T1-T3), lambda selected on val
-#   CBMS CNN:                published weights (weights.pt), probabilities computed here on the T0 tensors
+#   CBMS CNN:                published weights (weights.pt), probabilities computed here on the whole 256-px T0
+#                            tensors (the CBMS input), unchanged
 #
 # Models (test rows of main_table.csv):
 #   a  clinical               clinical LR (step 04 "clinical")
@@ -377,6 +379,8 @@ def main(argv=None):
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
                test=int((coh.split == "test").sum())),
                student_selected_lambda=scfg["selected_lambda"], control_selected_lambda=ccfg["selected_lambda"],
+               student_arch=scfg.get("arch", "cbmscnn"), student_recipe=scfg.get("recipe"),
+               student_roi_size=scfg.get("roi_size"),
                teacher_C={fs: tcfg["feature_sets"][fs]["selected_C"] for fs in ("clinical", "clinical_emb", "full")},
                torch=torch.__version__, md5=dict(
                    cohort=cohort_md5, weights=md5(args.weights), index=md5(index_path),
@@ -389,6 +393,7 @@ def main(argv=None):
 
     cols = ["id", "model", "fit", "val_auroc", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "calib_slope",
             "threshold", "recall_pcr", "specificity", "precision_pcr", "f1_pcr"]
+    print(f"student: {scfg.get('arch', 'cbmscnn')} recipe {scfg.get('recipe')} ROI {scfg.get('roi_size')}")
     print(f"\ntest (n={len(coh[coh.split == 'test'])}); lambda student {scfg['selected_lambda']:g}, control "
           f"{ccfg['selected_lambda']:g}; late-fusion alpha {fits['late_fusion_alpha']:.2f}")
     print(main_t[cols].round(3).to_string(index=False))

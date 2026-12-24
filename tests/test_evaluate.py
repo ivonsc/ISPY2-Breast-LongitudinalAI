@@ -99,6 +99,7 @@ def test_outputs(data):
     cfg = json.loads((out / "config.json").read_text())
     assert cfg["student_selected_lambda"] == 0.5 and cfg["control_selected_lambda"] == 0.25
     assert 0 <= cfg["late_fusion_alpha"] <= 1
+    assert cfg["student_arch"] == "cbmscnn" and cfg["student_recipe"] is None     # fake runs predate --arch
 
 
 def test_models_are_built_from_the_right_inputs(data):
