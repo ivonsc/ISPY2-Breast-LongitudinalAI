@@ -100,7 +100,12 @@ def load(args, need_masks):
         bad = [p for p in coh.pid if p not in mi.index or mi.status.get(p) != "ok" or not bool(mi.tensor_match.get(p))]
         if bad:
             raise SystemExit(f"{len(bad)} patients without a matching mask in {args.masks}, e.g. {bad[:3]}")
+        if "roi_fallback" not in mi:
+            raise SystemExit(f"{args.masks}/masks_index.csv predates the ROI fallback: rerun 02d")
         coh["cy"], coh["cx"] = mi.cy.reindex(coh.pid).to_numpy(), mi.cx.reindex(coh.pid).to_numpy()
+        coh["roi_fallback"] = mi.roi_fallback.reindex(coh.pid).to_numpy()
+        for r in coh[coh.roi_fallback == 1].itertuples():
+            print(f"WARNING: {r.pid} ({r.split}): empty central-slice mask, ROI on the crop centre (roi_fallback=1)")
         M = np.stack([np.load(os.path.join(args.masks, f"{p}_T0_mask.npy")) for p in coh.pid]).astype(np.float32)
         if M.shape[1:] != X.shape[2:]:
             raise SystemExit(f"mask shape {M.shape[1:]} != tensor shape {X.shape[2:]}")

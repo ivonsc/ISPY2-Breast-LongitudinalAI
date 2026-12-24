@@ -68,3 +68,45 @@ def test_02d_masks_match_their_tensors(src, tmp_path):
     assert not pd.read_csv(tmp_path / "m2" / "masks_index.csv").tensor_match.iloc[0]
     with pytest.raises(SystemExit, match="must not be the tensor folder"):
         step02d.main(args + ["--out", str(tmp_path / "t")])
+
+
+def test_02d_empty_central_slice_uses_crop_centre(tmp_path, capsys):
+    """Mask discontinuous in z, midpoint in a gap: kept, ROI on the crop centre, roi_fallback=1, exit 0."""
+    import nibabel as nib
+    from ispy2pcr.data.breastdcedl import index_crop
+    src = str(tmp_path / "fake")
+    make_fake_idc.main(src)
+    meta = os.path.join(src, "fake_meta.csv")
+    assert step02c.main(["--crop", src, "--out", str(tmp_path / "t"), "--meta", meta, "--workers", "1",
+                         "--results", str(tmp_path / "r"), "--no-qc"]) == 0
+    entry = index_crop(src)["FAKE-0"]
+    img = nib.load(entry["mask"])
+    m = np.asarray(img.dataobj).copy()
+    zs = np.where(m.any(axis=(1, 2)))[0]
+    zc = (zs.min() + zs.max()) // 2
+    m[zc - 2:zc + 3] = 0                                            # gap around the midpoint, extremes kept
+    nib.save(nib.Nifti1Image(m, img.affine), entry["mask"])
+    rc = step02d.main(["--crop", src, "--tensors", str(tmp_path / "t"), "--meta", meta, "--workers", "1",
+                       "--results", str(tmp_path / "r"), "--out", str(tmp_path / "m"), "--roi-sizes", "8", "96"])
+    assert rc == 0
+    r = pd.read_csv(tmp_path / "m" / "masks_index.csv").iloc[0]
+    assert r.status == "ok" and r.tensor_match and r.roi_fallback == 1 and r.roi_centre == "crop_centre"
+    assert (r.cy, r.cx) == ((r.h - 1) / 2, (r.w - 1) / 2) and r.area_px == 0
+    assert np.load(tmp_path / "m" / "FAKE-0_T0_mask.npy").sum() == 0
+    s = pd.read_csv(tmp_path / "r" / "02d_t0_masks" / "default" / "summary.csv").iloc[0]
+    assert s.roi_fallback == 1 and s.roi_fallback_pids == "FAKE-0" and s.failed == 0
+    assert "WARNING: FAKE-0: empty mask on the central slice" in capsys.readouterr().out
+
+
+def test_02d_counts_bboxes_larger_than_the_window(src, tmp_path, capsys):
+    meta = os.path.join(src, "fake_meta.csv")
+    assert step02c.main(["--crop", src, "--out", str(tmp_path / "t"), "--meta", meta, "--workers", "1",
+                         "--results", str(tmp_path / "r"), "--no-qc"]) == 0
+    assert step02d.main(["--crop", src, "--tensors", str(tmp_path / "t"), "--meta", meta, "--workers", "1",
+                         "--results", str(tmp_path / "r"), "--out", str(tmp_path / "m"),
+                         "--roi-sizes", "1", "1000"]) == 0
+    r = pd.read_csv(tmp_path / "m" / "masks_index.csv").iloc[0]
+    assert r.roi_fallback == 0 and r.bbox_h == r.y_max - r.y_min + 1
+    s = pd.read_csv(tmp_path / "r" / "02d_t0_masks" / "default" / "summary.csv").iloc[0]
+    assert s.bbox_gt_1 == 1 and s.bbox_gt_1000 == 0
+    assert "bbox larger than 1 px" in capsys.readouterr().out

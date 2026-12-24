@@ -29,7 +29,7 @@ def data(tmp_path):
         m = np.zeros((16, 16), np.uint8)
         m[5:11, 5:11] = 1
         np.save(tmp_path / "m" / f"{p}_T0_mask.npy", m)
-        rows.append(dict(pid=p, status="ok", tensor_match=True, cy=7.5, cx=7.5))
+        rows.append(dict(pid=p, status="ok", tensor_match=True, cy=7.5, cx=7.5, roi_fallback=0))
     pd.DataFrame(rows).to_csv(tmp_path / "m" / "masks_index.csv", index=False)
     for p in coh.pid[coh.split == "test"]:                         # test tensors are never read
         os.remove(tmp_path / "tens" / f"{p}_T0.npy")

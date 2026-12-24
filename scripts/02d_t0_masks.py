@@ -5,13 +5,19 @@
 # (build_25d_crop) and keeps the mask of the central slice. The rebuilt tensor must be IDENTICAL to the saved
 # <pid>_T0.npy (tensor_match): this checks that the mask belongs to that tensor (same pid, slices and orientation).
 # No label is read. Masks go to a separate folder (--out), never into the tensor folder / tensors_index.csv.
+# ROI centre = centroid of the central-slice mask. Fallback (fixed 2026-12-24, before any ROI result): if that slice
+# is empty (a mask discontinuous in z whose midpoint falls in a gap: ISPY2-111674 test, ISPY2-120001 train on
+# rdlab), the centre of the BreastDCEDL crop ((H-1)/2, (W-1)/2; the crop is cut around the lesion; no VOI exists
+# for the crop T0), with roi_fallback=1 and an all-zero mask. Those patients are kept (never excluded) and warned.
+# The summary also counts the central-slice bounding boxes larger than --roi-sizes (tumours cut by such a window).
 #
 # Usage:
 #     python scripts/02d_t0_masks.py --crop $DATA_ROOT/zenodo --tensors $DATA_ROOT/tensors \
 #         --meta $DATA_ROOT/breastdcedl/metadata/BreastDCEDL_metadata_min_crop.csv --out $DATA_ROOT/t0_masks
 # Outputs: <out>/<pid>_T0_mask.npy (uint8, H x W, central slice), <out>/masks_index.csv (pid, h, w, area_px,
-#          cy, cx = centroid, bbox, tensor_match, status); results/02d_t0_masks/<run_name>/{config.json, summary.csv}
-# Exit code 1 if any patient failed or its tensor does not match.
+#          cy, cx = ROI centre, roi_fallback, bbox, tensor_match, status);
+#          results/02d_t0_masks/<run_name>/{config.json, summary.csv}
+# Exit code 1 if any patient failed or its tensor does not match (a roi_fallback is not a failure).
 
 # %%
 import argparse
@@ -35,11 +41,17 @@ def one(job):
         x, mask_c, _, info = build_25d_crop(entry, meta)
         saved = np.load(os.path.join(tensors, f"{pid}_T0.npy"))
         row["tensor_match"] = bool(saved.shape == x.shape and np.array_equal(saved, x))
-        cy, cx = centroid(mask_c)
-        ys, xs = np.where(mask_c)
-        row.update(h=mask_c.shape[0], w=mask_c.shape[1], area_px=int(mask_c.sum()), cy=cy, cx=cx,
-                   y_min=int(ys.min()), y_max=int(ys.max()), x_min=int(xs.min()), x_max=int(xs.max()),
-                   z_center=info["z_center"])
+        h, w = mask_c.shape
+        row.update(h=h, w=w, area_px=int(mask_c.sum()), z_center=info["z_center"], z_start=info["z_start"],
+                   z_end=info["z_end"])
+        if mask_c.any():
+            cy, cx = centroid(mask_c)
+            ys, xs = np.where(mask_c)
+            row.update(cy=cy, cx=cx, roi_fallback=0, roi_centre="mask_centroid", y_min=int(ys.min()),
+                       y_max=int(ys.max()), x_min=int(xs.min()), x_max=int(xs.max()),
+                       bbox_h=int(ys.max() - ys.min() + 1), bbox_w=int(xs.max() - xs.min() + 1))
+        else:       # empty central slice: centre of the BreastDCEDL crop
+            row.update(cy=(h - 1) / 2, cx=(w - 1) / 2, roi_fallback=1, roi_centre="crop_centre")
         tmp = os.path.join(out, f"{pid}_T0_mask.tmp.npy")
         np.save(tmp, mask_c.astype(np.uint8))
         os.replace(tmp, os.path.join(out, f"{pid}_T0_mask.npy"))
@@ -57,6 +69,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True, help="mask folder (separate from --tensors)")
     ap.add_argument("--pids", nargs="+", help="only these patients (testing)")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--roi-sizes", type=int, nargs="+", default=[96, 128], help="bbox sizes to count in the summary")
     ap.add_argument("--run-name", default="default")
     ap.add_argument("--results", default="results")
     ap.add_argument("--seed", type=int, default=0, help="unused (deterministic step); kept for uniformity")
@@ -84,18 +97,33 @@ def main(argv=None):
     else:
         rows = [one(j) for j in jobs]
     res = pd.DataFrame(rows)
+    for c in ("tensor_match", "roi_fallback", "bbox_h", "bbox_w", "area_px"):
+        if c not in res:
+            res[c] = np.nan
     res.to_csv(os.path.join(args.out, "masks_index.csv"), index=False)
-    bad = res[(res.status != "ok") | ~res.get("tensor_match", pd.Series(False, index=res.index)).fillna(False)
-              .astype(bool)]
-    summary = pd.DataFrame([dict(patients=len(res), ok=int((res.status == "ok").sum()),
-                                 tensor_match=int(res.get("tensor_match", pd.Series(dtype=bool)).fillna(False).sum()),
-                                 failed=len(bad))])
-    summary.to_csv(os.path.join(run_dir, "summary.csv"), index=False)
-    print(summary.to_string(index=False))
-    if "area_px" in res:
-        print(f"central-slice mask area (px): median {res.area_px.median():.0f}, min {res.area_px.min():.0f}, "
-              f"max {res.area_px.max():.0f}; bbox height max {(res.y_max - res.y_min + 1).max():.0f}, "
-              f"width max {(res.x_max - res.x_min + 1).max():.0f}")
+    match = res.tensor_match.astype("boolean").fillna(False).astype(bool)
+    bad = res[(res.status != "ok") | ~match]
+    ok = res[res.status == "ok"]
+    fb = ok[ok.roi_fallback == 1]
+    side = ok[["bbox_h", "bbox_w"]].max(axis=1)
+    s = dict(patients=len(res), ok=len(ok), tensor_match=int(match.sum()), failed=len(bad), roi_fallback=len(fb),
+             roi_fallback_pids=" ".join(fb.pid))
+    for S in args.roi_sizes:
+        s[f"bbox_gt_{S}"] = int((side > S).sum())
+    pd.DataFrame([s]).to_csv(os.path.join(run_dir, "summary.csv"), index=False)
+    print(pd.DataFrame([s]).drop(columns="roi_fallback_pids").to_string(index=False))
+    with_mask = ok[ok.roi_fallback == 0]
+    if len(with_mask):
+        print(f"central-slice mask area (px, non-empty): median {with_mask.area_px.median():.0f}, "
+              f"min {with_mask.area_px.min():.0f}, max {with_mask.area_px.max():.0f}; bbox max "
+              f"{with_mask.bbox_h.max():.0f} x {with_mask.bbox_w.max():.0f}")
+        for S in args.roi_sizes:
+            n = int((side > S).sum())
+            print(f"bbox larger than {S} px (height or width): {n} / {len(with_mask)} ({n / len(with_mask):.1%}): "
+                  f"a {S} x {S} window cuts these tumours")
+    for r in fb.itertuples():
+        print(f"WARNING: {r.pid}: empty mask on the central slice z={r.z_center} (mask z {r.z_start}-{r.z_end}, "
+              f"discontinuous): ROI centred on the crop centre (roi_fallback=1); patient kept")
     for r in bad.itertuples():
         print(f"FAILED {r.pid}: {r.status} (tensor_match={getattr(r, 'tensor_match', None)})")
     return len(bad)

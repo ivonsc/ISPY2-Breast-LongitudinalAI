@@ -1,7 +1,9 @@
 #!/bin/bash
 # Second diagnosis of the student recipe (lambda = 0, train/val only, test never read), on one GPU:
-#   0. 02d: central-slice T0 masks from the BreastDCEDL crop (only if $MASKS/masks_index.csv does not exist yet);
-#      every mask is checked against its tensor (rebuilt tensor identical to <pid>_T0.npy), else the job stops.
+#   0. 02d: central-slice T0 masks from the BreastDCEDL crop (if $MASKS/masks_index.csv is missing, has failed rows
+#      or no roi_fallback column); every mask is checked against its tensor (rebuilt tensor identical to
+#      <pid>_T0.npy), else the job stops. An empty central-slice mask is not a failure: ROI on the crop centre
+#      (roi_fallback=1), warned in the summary.
 #   1. checks: label mapping (5 examples + cross-check with the metadata) and overfitting of 32 train patients
 #      (CBMS CNN, lr 1e-3, no augmentation, 100 epochs). If the train AUROC does not reach 0.95 the job stops here
 #      (exit code 2) and the variants are not run.
@@ -35,7 +37,8 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
 echo "Job ${SLURM_JOB_ID:-local} on $(hostname) | $(date) | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
 "$PY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
-if [ ! -f "$MASKS/masks_index.csv" ]; then
+# (re)build the masks if the index is missing, has failed rows or predates the ROI fallback column
+if ! "$PY" -c "import sys, pandas as pd; m = pd.read_csv(sys.argv[1]); sys.exit(0 if 'roi_fallback' in m and (m.status == 'ok').all() else 1)" "$MASKS/masks_index.csv" 2>/dev/null; then
     echo "=== 02d: T0 masks -> $MASKS"
     "$PY" scripts/02d_t0_masks.py --crop "$CROP" --tensors "$TENSORS" --meta "$META" --out "$MASKS" \
         --workers "${SLURM_CPUS_PER_TASK:-4}" --run-name "${RUN_NAME:-diag2}"
