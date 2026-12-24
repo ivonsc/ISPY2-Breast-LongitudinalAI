@@ -68,6 +68,8 @@ def main(argv=None):
         scfg = json.load(f)
     if "selected_lambda" not in scfg:
         raise SystemExit(f"{args.student_run} has no selected_lambda: step 05 did not finish")
+    if scfg.get("arch", "cbmscnn") != "cbmscnn":
+        raise SystemExit("05b supports only --arch cbmscnn step-05 runs (the ResNet18 student is not cross-fitted)")
     ns = SimpleNamespace(**{k: scfg[k] if k in scfg else OLD_DEFAULTS[k] for k in INHERITED})
     lambdas = args.lambdas or sorted({float(scfg["selected_lambda"]), 0.0})
     seeds = args.seeds or scfg["seeds"]

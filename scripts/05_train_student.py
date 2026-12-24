@@ -1,5 +1,15 @@
 # %% [markdown]
-# # Step 5 — Student: CBMS CNN on T0, trained with pCR loss + distillation from the step-04 teacher
+# # Step 5 — Student CNN on T0, trained with pCR loss + distillation from the step-04 teacher
+#
+# Student (decided 2026-12-24 after the 05c diagnosis; the CBMS CNN does not learn even train): --arch resnet18
+# (default) = torchvision ResNet18 with ImageNet weights (conv1 = mean of the RGB filters over the 9 channels), on a
+# 128 x 128 ROI (--roi-size) centred on the central-slice tumour mask of T0 (02d; crop centre if that slice is empty,
+# roi_fallback=1), per-channel min-max on the window. Fixed training schedule (no epoch chosen on val, no early
+# stopping): the model of the LAST epoch is kept. --recipe = one of the 05c RECIPES (base, reg_short, reg_strong,
+# reg_freeze, reg_smooth: epochs, AdamW weight decay, dropout before fc, ROI-centre jitter, intensity scaling,
+# frozen early layers, label smoothing of the label term only); the recipe is chosen with lambda = 0 on val (05c,
+# criterion: ensemble val AUROC at the last epoch) and applied unchanged to every lambda and both teachers.
+# --arch cbmscnn keeps the original CBMS A1 recipe described below (early stopping on val AUROC).
 #
 # The student sees ONLY the T0 tensor (9 channels, the CBMS input built by 02c). The teacher's out-of-fold train
 # probabilities (step 04, `full/targets_train.csv`: clinical + T0 embedding + longitudinal FTV T0–T3) carry the
@@ -64,6 +74,7 @@
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import random
@@ -77,6 +88,10 @@ import torch.nn.functional as F
 from sklearn.metrics import brier_score_loss, roc_auc_score
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+_spec05c = importlib.util.spec_from_file_location(
+    "step05c", os.path.join(os.path.dirname(os.path.abspath(__file__)), "05c_diagnose_recipe.py"))
+step05c = importlib.util.module_from_spec(_spec05c)
+_spec05c.loader.exec_module(step05c)        # ROI windows, augmentation, recipes, ResNet18: the same code as 05c
 from ispy2pcr.data.transformations import train_tf, val_tf  # noqa: E402  (identical to CBMS transformations.py)
 from ispy2pcr.eval.metrics import bootstrap_ci, threshold_metrics, youden_threshold  # noqa: E402
 from ispy2pcr.models.mri_cnn_model import A1_MRI_CNN  # noqa: E402  (identical to CBMS mri_cnn_model.py)
@@ -262,6 +277,76 @@ def train_one(lam, seed, data, args, device):
     return model, rows, best_epoch, best_auc
 
 
+def train_resnet(lam, seed, data, args, device):
+    """ResNet18 student with the 05c recipe and a fixed schedule; returns (last-epoch model, rows, last epoch, val
+    AUROC at the last epoch). Loss: distill_loss with the label term on smoothed labels (recipe smoothing)."""
+    rc = step05c.RECIPES[args.recipe]
+    epochs = args.base_epochs if rc["epochs"] is None else args.reg_epochs
+    step05c.seed_all(seed)
+    x_tr, y_tr, pt_tr, x_val, y_val, win, offs = data
+    model = step05c.make_model("resnet18", x_tr.shape[1], args.resnet_weights == "imagenet", rc["dropout"]).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=rc["wd"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=args.lr * 0.01)
+    gen = torch.Generator().manual_seed(seed)
+    y_lab = y_tr * (1 - rc["smoothing"]) + rc["smoothing"] / 2
+    frozen, rows, y_np = step05c.frozen_modules(model), [], y_tr.numpy()
+    bs = args.batch_size or 16
+    for epoch in range(epochs):
+        freeze = epoch < rc["freeze_epochs"]
+        for m in frozen:
+            for prm in m.parameters():
+                prm.requires_grad = not freeze
+        model.train()
+        if freeze:
+            for m in frozen:
+                m.eval()
+        perm = torch.randperm(len(y_tr), generator=gen)
+        tot = {"loss": 0.0, "bce": 0.0, "kd": 0.0}
+        for i in range(0, len(perm), bs):
+            b = perm[i:i + bs]
+            if len(b) < 2:
+                continue
+            xb = step05c.jitter_batch(win, offs, b, args.roi_size, rc["jitter"], rc["intensity"], False, gen)
+            logit = model(xb.to(device)).view(-1)
+            loss, bce, kd = distill_loss(logit, y_lab[b].to(device), pt_tr[b].to(device), lam, args.temperature)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            for k, v in zip(tot, (loss, bce, kd)):
+                tot[k] += v.item() * len(b)
+        lr_now = opt.param_groups[0]["lr"]
+        sched.step()
+        p_val, p_tr = predict(model, x_val, device), predict(model, x_tr, device)
+        rows.append(dict(lam=lam, seed=seed, epoch=epoch, lr=lr_now, frozen=freeze,
+                         **{f"train_{k}": v / len(y_tr) for k, v in tot.items()},
+                         train_eval_bce=bce_np(y_np, p_tr), train_auroc=roc_auc_score(y_np, p_tr),
+                         train_p_sd=float(np.std(p_tr)), val_bce=bce_np(y_val, p_val),
+                         val_auroc=roc_auc_score(y_val, p_val), val_p_sd=float(np.std(p_val))))
+    for m in frozen:
+        for prm in m.parameters():
+            prm.requires_grad = True
+    return model, rows, epochs - 1, rows[-1]["val_auroc"]
+
+
+def roi_inputs(df, args):
+    """ROI eval inputs (N, 9, S, S) of the patients of df (cy / cx from the 02d mask index)."""
+    X = np.stack([np.load(p).astype(np.float32) for p in df.path])
+    return X, step05c.make_inputs(X, None, df, args.roi_size, False)
+
+
+def add_roi_centres(df, masks):
+    mi = pd.read_csv(os.path.join(masks, "masks_index.csv")).set_index("pid")
+    if "roi_fallback" not in mi:
+        raise SystemExit(f"{masks}/masks_index.csv predates the ROI fallback: rerun 02d")
+    bad = [p for p in df.pid if p not in mi.index or mi.status.get(p) != "ok" or not bool(mi.tensor_match.get(p))]
+    if bad:
+        raise SystemExit(f"{len(bad)} patients without a matching T0 mask in {masks}, e.g. {bad[:3]}")
+    df = df.copy()
+    df["cy"], df["cx"] = mi.cy.reindex(df.pid).to_numpy(), mi.cx.reindex(df.pid).to_numpy()
+    df["roi_fallback"] = mi.roi_fallback.reindex(df.pid).to_numpy()
+    return df
+
+
 def summarise_lambdas(ens, runs, y_val, seed):
     rows = []
     for lam, g in ens[ens.split == "val"].groupby("lam"):
@@ -289,10 +374,18 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=1.0, help="fixed a priori, do not tune")
     ap.add_argument("--teacher-prior", choices=["shift", "none"], default="shift",
                     help="shift: move the balanced teacher to the train pCR prior (default, fixed a priori)")
+    ap.add_argument("--arch", choices=["resnet18", "cbmscnn"], default="resnet18",
+                    help="student: ResNet18 on the tumour ROI (default) or the CBMS A1 CNN")
+    ap.add_argument("--recipe", choices=list(step05c.RECIPES), help="05c recipe of the ResNet18 student (required)")
+    ap.add_argument("--roi-size", type=int, default=128)
+    ap.add_argument("--masks", help="02d folder (masks_index.csv) for the ROI centres (resnet18)")
+    ap.add_argument("--reg-epochs", type=int, default=12, help="epochs of the reg_* recipes (as 05c)")
+    ap.add_argument("--base-epochs", type=int, default=40, help="epochs of the base recipe (as 05c)")
+    ap.add_argument("--resnet-weights", choices=["imagenet", "none"], default="imagenet")
     ap.add_argument("--init", choices=["scratch", "cbms"], default="scratch")
     ap.add_argument("--weights", help="CBMS state_dict (weights.pt), only for --init cbms")
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=None, help="default 16 (resnet18, as 05c) / 8 (cbmscnn, A1)")
     ap.add_argument("--max-epochs", type=int, default=60)
     ap.add_argument("--patience", type=int, default=5, help="early stopping on val AUROC (CBMS: 5)")
     ap.add_argument("--lr-patience", type=int, default=10, help="ReduceLROnPlateau patience (CBMS: 10)")
@@ -311,6 +404,13 @@ def main(argv=None):
         raise SystemExit("--lambdas must be distinct values in [0, 1]")
     if args.init == "cbms" and not args.weights:
         raise SystemExit("--init cbms needs --weights")
+    if args.arch == "resnet18":
+        if not args.recipe or not args.masks:
+            raise SystemExit("--arch resnet18 needs --recipe and --masks (02d)")
+        if args.init == "cbms" or args.reference_weights:
+            raise SystemExit("--init cbms / --reference-weights are for --arch cbmscnn only")
+    elif args.batch_size is None:
+        args.batch_size = 8
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.allow_tf32 = False
@@ -330,8 +430,18 @@ def main(argv=None):
     train["p_teacher_raw"] = train.p_teacher
     if args.teacher_prior == "shift":
         train["p_teacher"] = prior_shift(train.p_teacher_raw, n_pos, n_neg)
-    x_tr, x_val, x_te = (load_tensors(d.path) for d in (train, val, test))
-    print(f"T0 tensors {tuple(x_tr.shape[1:])}; train pCR rate {train.pCR.mean():.3f}; p_teacher mean raw "
+    if args.arch == "resnet18":
+        train, val, test = (add_roi_centres(d, args.masks) for d in (train, val, test))
+        for r in pd.concat([train, val, test]).query("roi_fallback == 1").itertuples():
+            print(f"WARNING: {r.pid} ({r.split}): empty central-slice mask, ROI on the crop centre (roi_fallback=1)")
+        X_tr, x_tr = roi_inputs(train, args)
+        (_, x_val), (_, x_te) = roi_inputs(val, args), roi_inputs(test, args)
+        win, offs = step05c.make_windows(X_tr, None, train, args.roi_size, False,
+                                         step05c.RECIPES[args.recipe]["jitter"])
+        del X_tr
+    else:
+        x_tr, x_val, x_te = (load_tensors(d.path) for d in (train, val, test))
+    print(f"student inputs {tuple(x_tr.shape[1:])} ({args.arch}); train pCR rate {train.pCR.mean():.3f}; p_teacher mean raw "
           f"{train.p_teacher_raw.mean():.3f} -> used {train.p_teacher.mean():.3f} (SD {train.p_teacher.std():.3f}, "
           f"--teacher-prior {args.teacher_prior})")
     if abs(train.p_teacher.mean() - train.pCR.mean()) > 0.05:
@@ -349,6 +459,8 @@ def main(argv=None):
                                                                        if k != "model"))
     data = (x_tr, torch.tensor(train.pCR.to_numpy(np.float32)), torch.tensor(train.p_teacher.to_numpy(np.float32)),
             x_val, y_val.to_numpy())
+    if args.arch == "resnet18":
+        data = data + (win, offs)
 
     cfg = dict(vars(args), device_used=str(device), torch=torch.__version__,
                n=dict(train=len(train), val=len(val), test=len(test)), teacher_targets=tpath,
@@ -368,7 +480,8 @@ def main(argv=None):
     for lam in args.lambdas:
         for seed in args.seeds:
             t0 = time.time()
-            model, rows, ep, auc = train_one(lam, seed, data, args, device)
+            fit = train_resnet if args.arch == "resnet18" else train_one
+            model, rows, ep, auc = fit(lam, seed, data, args, device)
             hist += rows
             runs.append(dict(lam=lam, seed=seed, best_epoch=ep, best_val_auroc=auc, epochs_run=len(rows)))
             torch.save(model.state_dict(), os.path.join(out, "weights", f"lambda{lam:g}_seed{seed}.pt"))
@@ -401,7 +514,8 @@ def main(argv=None):
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
 
-    print("\nval AUROC of the seed ensemble per lambda (epochs and lambda chosen on val: optimistic):")
+    print("\nval AUROC of the seed ensemble per lambda (lambda chosen on val: optimistic"
+          + ("; fixed schedule, last epoch)" if args.arch == "resnet18" else "; epochs chosen on val)") + ":")
     print(summary.round(3).to_string(index=False))
     print(f"selected lambda = {lam_sel:g} -> {out}")
     if lam_sel == max(args.lambdas) and len(args.lambdas) > 1:
