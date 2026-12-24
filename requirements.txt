@@ -1,6 +1,8 @@
 # Python >= 3.10
-torch>=2.1   # rdlab: torch==2.11.0+cu128 (the driver supports up to CUDA 12.8):
-             #   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+# rdlab (env ispy2pcr): torch==2.11.0+cu128 and torchvision==0.26.0+cu128. The GPU driver supports up to CUDA 12.8,
+# so torch 2.15 does not see the GPU there. Steps 03 and 04 ran earlier with torch 2.15 on CPU.
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+torch>=2.1
 torchvision>=0.16
 torchinfo>=1.8
 numpy>=1.24
