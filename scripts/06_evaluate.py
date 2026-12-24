@@ -45,7 +45,7 @@
 #
 # Guards: the step-04 run must be nested-CV; the main student must use the "full" teacher and the control the
 # "clinical_emb" teacher of the SAME step-04 run (both multimodal; the image run image-only, full teacher, same
-# recipe / ROI / lambdas / tensors / masks, seeds may differ), whose targets must be unchanged since (md5), with the same cohort
+# recipe / ROI / lambdas / seeds / tensors / masks), whose targets must be unchanged since (md5), with the same cohort
 # and tensors index (md5) and otherwise identical step-05 settings; every val/test patient must have every
 # prediction and an ok T0 row. Test is
 # evaluated once: an existing run folder is refused, and a second run under 06_evaluate needs
@@ -190,8 +190,9 @@ SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr
                  "roi_size", "reg_epochs", "base_epochs", "resnet_weights", "masks", "recipe_params", "student_inputs",
                  "clinical_columns", "clin_init", "clin_lr", "clin_init_coef", "clin_init_intercept"]
 SAME_MD5 = ["index", "masks_index", "recipes_script"]
-# image-only run (d0) vs main: may differ in the inputs and the seeds; the recipes script md5 / masks path only warn
-IMG_FREE = ["seeds", "student_inputs", "clinical_columns", "masks", "clin_init", "clin_lr", "clin_init_coef",
+# image-only run (d0) vs main: may differ only in the inputs (same seeds: img10, 2026-12-24); the recipes script md5
+# / masks path only warn
+IMG_FREE = ["student_inputs", "clinical_columns", "masks", "clin_init", "clin_lr", "clin_init_coef",
             "clin_init_intercept"]
 
 
@@ -384,8 +385,8 @@ def main(argv=None):
     diff = [k for k in SAME_SETTINGS if k not in IMG_FREE and scfg.get(k) != icfg.get(k)]
     diff += [f"md5 {k}" for k in ("index", "masks_index") if scfg["md5"].get(k) != icfg["md5"].get(k)]
     if diff:
-        raise SystemExit(f"image-only and multimodal students differ in more than the inputs / seeds: {diff}")
-    for k in ("masks", "seeds"):
+        raise SystemExit(f"image-only and multimodal students differ in more than the inputs: {diff}")
+    for k in ("masks",):
         if scfg.get(k) != icfg.get(k):
             print(f"note: image-only run {k} = {icfg.get(k)} vs multimodal {scfg.get(k)}")
     if scfg["md5"].get("recipes_script") != icfg["md5"].get("recipes_script"):

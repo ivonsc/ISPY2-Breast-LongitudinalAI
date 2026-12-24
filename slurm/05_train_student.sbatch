@@ -7,7 +7,7 @@
 #     mkdir -p slurm/logs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05_train_student.sbatch                  # main (mm_main)
 #     TEACHER_FS=clinical_emb RUN_NAME=mm_ctrl DATA_ROOT=... sbatch slurm/05_train_student.sbatch
-# Image-only student (ablation d0 of step 06; e.g. the existing r18_main run): STUDENT_INPUTS=image.
+# Image-only student (ablation d0 of step 06, 10 seeds): STUDENT_INPUTS=image RUN_NAME=img10.
 # Optional: RUN_NAME (default mm_main; an existing run folder is refused), TEACHER_FS (default full), SEED (bootstrap,
 # default 0), TEACHER (step-04 run folder, default results/04_train_teacher/nested_cv), COHORT, TENSORS,
 # MASKS (02d, default $DATA_ROOT/t0_masks), EXTRA (e.g. "--lambdas 0 0.5 --seeds 0 1").
@@ -17,7 +17,7 @@
 #SBATCH --nodelist=node808
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=24G
+#SBATCH --mem=32G
 #SBATCH --time=12:00:00
 #SBATCH --output=slurm/logs/%x_%j.out
 #SBATCH --error=slurm/logs/%x_%j.err

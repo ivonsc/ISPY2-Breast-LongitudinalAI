@@ -54,7 +54,7 @@ def make_fake(root, n_val=60, n_test=60, seed=0):
                     t0_source="breastdcedl")
     for run, fs, lam, inputs, seeds in (("student", "full", 0.5, "image_clinical", [0, 1]),
                                         ("control", "clinical_emb", 0.25, "image_clinical", [0, 1]),
-                                        ("image", "full", 0.0, "image", [0])):
+                                        ("image", "full", 0.0, "image", [0, 1])):
         d = root / run
         d.mkdir()
         e = pd.concat([pd.DataFrame(dict(pid=pid, split=coh.split, lam=l, p_student=noisy(sc)))
@@ -104,7 +104,7 @@ def test_outputs(data):
     assert cfg["student_selected_lambda"] == 0.5 and cfg["control_selected_lambda"] == 0.25
     assert 0 <= cfg["late_fusion_alpha"] <= 1
     assert cfg["student_arch"] == "cbmscnn" and cfg["student_recipe"] is None     # fake runs predate --arch
-    assert cfg["image_selected_lambda"] == 0.0 and cfg["seeds"]["image"] == [0] and cfg["student_inputs"] == \
+    assert cfg["image_selected_lambda"] == 0.0 and cfg["seeds"]["image"] == [0, 1] and cfg["student_inputs"] == \
         "image_clinical"
 
 
@@ -240,7 +240,10 @@ def test_image_run_guards(data):
     with pytest.raises(SystemExit, match="expected 'image_clinical'"):
         run(data, "x")
     _set(data / "student" / "config.json", student_inputs="image_clinical")
-    _set(data / "image" / "config.json", lr=1e-3)
+    c = _set(data / "image" / "config.json", lr=1e-3)
+    with pytest.raises(SystemExit, match="more than the inputs"):
+        run(data, "x")
+    (data / "image" / "config.json").write_text(json.dumps(dict(c, seeds=[0])))        # e.g. r18_main, 5 seeds
     with pytest.raises(SystemExit, match="more than the inputs"):
         run(data, "x")
 
