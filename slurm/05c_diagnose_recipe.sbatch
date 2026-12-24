@@ -14,7 +14,11 @@
 #     mkdir -p slurm/logs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05c_diagnose_recipe.sbatch
 # Optional: RUN_NAME (default diag2; an existing folder is refused), COHORT, TENSORS, MASKS (default
-# $DATA_ROOT/t0_masks), CROP (default $DATA_ROOT/zenodo), META, VARIANTS, EXTRA. GPU flags as in 05_train_student.sbatch.
+# $DATA_ROOT/t0_masks), CROP (default $DATA_ROOT/zenodo), META, VARIANTS, RECIPES (default base; see 05c header),
+# CHECKS (default --checks; CHECKS= skips the checks), EXTRA. GPU flags as in 05_train_student.sbatch.
+# Regularisation diagnosis (diag4; selection by the ensemble val AUROC at the last epoch, fixed before the results):
+#     RUN_NAME=diag4 CHECKS= VARIANTS=roi128_resnet18 RECIPES="reg_short reg_strong reg_freeze reg_smooth" \
+#         DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/05c_diagnose_recipe.sbatch
 #SBATCH --job-name=05c_diag
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
@@ -33,6 +37,8 @@ MASKS=${MASKS:-$DATA_ROOT/t0_masks}
 CROP=${CROP:-$DATA_ROOT/zenodo}
 META=${META:-$DATA_ROOT/breastdcedl/metadata/BreastDCEDL_metadata_min_crop.csv}
 VARIANTS=${VARIANTS:-roi96_cbmscnn roi128_cbmscnn roi96_resnet18 roi96_resnet18_mask}
+RECIPES=${RECIPES:-base}
+CHECKS=${CHECKS---checks}
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 
@@ -44,10 +50,10 @@ if ! "$PY" -c "import sys, pandas as pd; m = pd.read_csv(sys.argv[1]); sys.exit(
     "$PY" scripts/02d_t0_masks.py --crop "$CROP" --tensors "$TENSORS" --meta "$META" --out "$MASKS" \
         --workers "${SLURM_CPUS_PER_TASK:-4}" --run-name "${RUN_NAME:-diag2}"
 fi
-echo "=== 05c: checks + variants: $VARIANTS"
+echo "=== 05c: ${CHECKS:-no checks} | variants: $VARIANTS | recipes: $RECIPES"
 set +e
 "$PY" scripts/05c_diagnose_recipe.py --cohort "$COHORT" --tensors "$TENSORS" --masks "$MASKS" --meta "$META" \
-    --checks --variants $VARIANTS --seeds 0 1 2 --device cuda --run-name "${RUN_NAME:-diag2}" ${EXTRA:-}
+    $CHECKS --variants $VARIANTS --recipes $RECIPES --seeds 0 1 2 --device cuda --run-name "${RUN_NAME:-diag2}" ${EXTRA:-}
 rc=$?
 set -e
 [ $rc -eq 2 ] && echo "STOPPED: no architecture passed the overfitting check (see overfit_summary.csv); variants not run"

@@ -22,22 +22,38 @@
 #   The window depends only on the mask (no label) and is the same for train/val/test (clamped inside the image).
 #   Normalisation: min-max per channel on the window (CBMS MinMaxNormalize, eps 1e-6); the mask channel stays 0/1;
 #   ResNet18 also standardises with the ImageNet gray mean / std inside the model.
-#   Same protocol for every variant: Adam lr --lr (1e-4), no weight decay, batch --batch-size (16), light
-#   augmentation (random H / V flips, rotation by k x 90 deg, per sample), cosine LR over --epochs (40) down to 1 % of
-#   lr (never 0; at epoch 20 of 40 it is still lr / 2), no early stopping. Two val predictions per model: at the best
-#   val BCE epoch (from epoch --min-epochs on) and at the last epoch; the ensemble (mean of the seeds) is scored on val.
+#   Common protocol: AdamW lr --lr (1e-4), batch --batch-size (16), light augmentation (random H / V flips, rotation
+#   by k x 90 deg, per sample), cosine LR over the recipe's epochs down to 1 % of lr (never 0), no early stopping.
+#   Two val predictions per model: at the best val BCE epoch (from epoch --min-epochs on; optimistic, reported only)
+#   and at the last epoch; the ensemble (mean of the seeds) is scored on val.
+# --recipes (applied to every variant; fixed 2026-12-24 after rdlab diag3, where roi128_resnet18 reached its best val
+#   BCE around epoch 5 and then overfitted; ensemble val AUROC best 0.654 / last 0.588):
+#   base        --epochs (40), no weight decay, no dropout (the diag3 protocol)
+#   reg_short   --reg-epochs (12), weight decay 1e-4 (AdamW, decoupled), dropout 0.5 before the ResNet fc
+#   reg_strong  as reg_short + weight decay 1e-3 + ROI-centre jitter U{-8..8} px per axis (the window stays inside a
+#               margin of 8 px around the un-jittered window, min-max on the shifted window) + intensity x U(0.9, 1.1)
+#               per image channel (after min-max; not the mask channel) + flips / rot90
+#   reg_freeze  as reg_strong + conv1, bn1 and layer1 frozen (no gradient, BatchNorm statistics fixed) for 3 epochs
+#   reg_smooth  as reg_strong + label smoothing 0.1 (targets 0.05 / 0.95; logged BCE with the true labels)
+#   The CBMS CNN keeps its own head (dropout 0.5); freezing applies to ResNet18 only. Eval inputs are never jittered.
+#   Selection criterion (fixed 2026-12-24, before these results): highest ensemble val AUROC at the LAST epoch (fixed
+#   schedule, no epoch chosen on val); ties -> simplest recipe (base < reg_short < reg_strong < reg_freeze <
+#   reg_smooth). summary.csv is sorted by it (rank_last). The chosen recipe is then applied unchanged to every lambda
+#   and both teachers.
 #
 # Usage:
 #     python scripts/05c_diagnose_recipe.py --cohort results/cohort/default/cohort.csv --tensors $DATA_ROOT/tensors \
 #         --masks $DATA_ROOT/t0_masks --checks --variants roi96_cbmscnn roi128_cbmscnn roi96_resnet18 \
 #         roi96_resnet18_mask --device cuda --run-name diag2
+#     python scripts/05c_diagnose_recipe.py ... --masks $DATA_ROOT/t0_masks --variants roi128_resnet18 \
+#         --recipes reg_short reg_strong reg_freeze reg_smooth --device cuda --run-name diag4
 # Outputs (results/05c_diagnose_recipe/<run_name>/, an existing folder is refused):
 #     checks_labels.csv, overfit_history.csv, overfit_summary.csv          (--checks)
-#     history.csv     variant, seed, epoch, lr, train_loss (augmented), train_bce/auroc/p_sd and val_bce/auroc/p_sd
-#                     (eval mode, no augmentation)
-#     runs.csv        variant, seed, best_epoch, val AUROC at best / last epoch
-#     summary.csv     variant: ensemble val AUROC (best-epoch and last-epoch predictions), mean seed AUROC, p_sd
-#     predictions_val.csv   variant, seed, pid, p_best, p_last;  config.json
+#     history.csv     variant, recipe, seed, epoch, lr, frozen, train_loss (augmented), train_bce/auroc/p_sd and
+#                     val_bce/auroc/p_sd (eval mode, no augmentation)
+#     runs.csv        variant, recipe, seed, epochs, best_epoch, val AUROC at best / last epoch
+#     summary.csv     variant x recipe: ensemble val AUROC (best / last), seed mean / SD, p_sd, rank_last
+#     predictions_val.csv   variant, recipe, seed, pid, p_best, p_last;  config.json
 
 # %%
 import argparse
@@ -115,22 +131,56 @@ def load(args, need_masks):
     return coh, X, M
 
 
-def make_inputs(X, M, coh, size, use_mask):
-    """Window (or whole image), per-channel min-max on it, optional mask channel -> float32 torch tensor."""
-    out = []
+RECIPES = {   # fixed 2026-12-24 (rdlab diag3: roi128_resnet18 best val BCE ~epoch 5, then overfits)
+    "base":       dict(epochs=None, wd=0.0, dropout=0.0, jitter=0, intensity=0.0, freeze_epochs=0, smoothing=0.0),
+    "reg_short":  dict(epochs="reg", wd=1e-4, dropout=0.5, jitter=0, intensity=0.0, freeze_epochs=0, smoothing=0.0),
+    "reg_strong": dict(epochs="reg", wd=1e-3, dropout=0.5, jitter=8, intensity=0.1, freeze_epochs=0, smoothing=0.0),
+    "reg_freeze": dict(epochs="reg", wd=1e-3, dropout=0.5, jitter=8, intensity=0.1, freeze_epochs=3, smoothing=0.0),
+    "reg_smooth": dict(epochs="reg", wd=1e-3, dropout=0.5, jitter=8, intensity=0.1, freeze_epochs=0, smoothing=0.1),
+}
+SIMPLICITY = list(RECIPES)          # tie-break order of the selection criterion: simplest first
+
+
+def minmax(x, use_mask):
+    """Per-channel min-max of the 9 image channels (CBMS MinMaxNormalize); the mask channel stays 0/1."""
+    img = x[:9]
+    lo, hi = img.min(axis=(1, 2), keepdims=True), img.max(axis=(1, 2), keepdims=True)
+    img = (img - lo) / (hi - lo + EPS)
+    return np.concatenate([img, x[9:10]]) if use_mask else img
+
+
+def make_windows(X, M, coh, size, use_mask, margin):
+    """Raw (unnormalised) windows of side size + 2 * margin, placed so that the ROI window (roi_window, as without
+    jitter) lies inside at offset (oy, ox); returns (windows (N, C, S2, S2) float32, offsets (N, 2) int)."""
+    from ispy2pcr.data.roi import roi_window
+    s2, out, offs = size + 2 * margin, [], []
     for i in range(len(X)):
         x = X[i] if M is None else np.concatenate([X[i], M[i][None]])
-        if size:
-            x = crop_roi(x, coh.cy.iloc[i], coh.cx.iloc[i], size)
-        img = x[:9]
-        lo, hi = img.min(axis=(1, 2), keepdims=True), img.max(axis=(1, 2), keepdims=True)
-        img = (img - lo) / (hi - lo + EPS)
-        out.append(np.concatenate([img, x[9:10]]) if use_mask else img)
-    return torch.from_numpy(np.stack(out).astype(np.float32))
+        if not use_mask:
+            x = x[:9]
+        c, h, w = x.shape
+        y0, x0 = roi_window(coh.cy.iloc[i], coh.cx.iloc[i], h, w, size)
+        by, bx = min(max(y0 - margin, 0), max(h - s2, 0)), min(max(x0 - margin, 0), max(w - s2, 0))
+        win = crop_roi(x, by + s2 / 2, bx + s2 / 2, s2) if (h < s2 or w < s2) else x[:, by:by + s2, bx:bx + s2]
+        out.append(np.ascontiguousarray(win))
+        offs.append((min(max(y0 - by, 0), s2 - size), min(max(x0 - bx, 0), s2 - size)))
+    return np.stack(out).astype(np.float32), np.array(offs, int)
 
 
-def make_model(arch, in_ch, pretrained):
-    return A1_MRI_CNN(in_ch=in_ch, dropout=0.5) if arch == "cbmscnn" else ResNet18In(in_ch, pretrained=pretrained)
+def make_inputs(X, M, coh, size, use_mask):
+    """Window (or whole image), per-channel min-max on it, optional mask channel -> float32 torch tensor."""
+    if size:
+        w, o = make_windows(X, M, coh, size, use_mask, 0)
+        return torch.from_numpy(np.stack([minmax(x, use_mask) for x in w]))
+    xs = X if M is None or not use_mask else np.concatenate([X, M[:, None]], axis=1)
+    return torch.from_numpy(np.stack([minmax(x, use_mask) for x in xs]).astype(np.float32))
+
+
+def make_model(arch, in_ch, pretrained, dropout=0.0):
+    """cbmscnn keeps its own head (dropout 0.5 before the last layer); `dropout` applies to ResNet18 (before fc)."""
+    if arch == "cbmscnn":
+        return A1_MRI_CNN(in_ch=in_ch, dropout=0.5)
+    return ResNet18In(in_ch, pretrained=pretrained, dropout=dropout)
 
 
 def light_augment(xb, gen):
@@ -147,6 +197,24 @@ def light_augment(xb, gen):
     return torch.stack(out)
 
 
+def jitter_batch(win, offs, idx, size, jitter, intensity, use_mask, gen):
+    """Training inputs with the ROI centre moved by U{-jitter..jitter} px per axis (inside the margin), min-max on
+    the shifted window, intensity x U(1 - intensity, 1 + intensity) per image channel; then flips / rot90."""
+    out = []
+    s2 = win.shape[-1]
+    d = torch.randint(-jitter, jitter + 1, (len(idx), 2), generator=gen).numpy() if jitter else np.zeros((len(idx), 2), int)
+    sc = (1 + (torch.rand((len(idx), 9), generator=gen).numpy() * 2 - 1) * intensity) if intensity else None
+    for j, i in enumerate(idx.tolist()):
+        oy = min(max(offs[i, 0] + d[j, 0], 0), s2 - size)
+        ox = min(max(offs[i, 1] + d[j, 1], 0), s2 - size)
+        x = minmax(win[i][:, oy:oy + size, ox:ox + size], use_mask)
+        if sc is not None:
+            x = x.copy()
+            x[:9] *= sc[j][:, None, None].astype(np.float32)
+        out.append(torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)))
+    return light_augment(torch.stack(out), gen)
+
+
 @torch.no_grad()
 def predict(model, x, device, bs=64):
     model.eval()
@@ -154,29 +222,51 @@ def predict(model, x, device, bs=64):
                       for i in range(0, len(x), bs)]).numpy()
 
 
-def fit(model, x_tr, y_tr, x_val, y_val, args, device, seed, epochs, lr, batch, augment, cosine, min_epochs=0):
-    """Train; per-epoch log in eval mode. Returns (rows, p_val at best val-BCE epoch, p_val last, best epoch)."""
+def frozen_modules(model):
+    """conv1 + bn1 + layer1 of a ResNet18In (nothing for the CBMS CNN)."""
+    net = getattr(model, "net", None)
+    return [] if net is None else [net.conv1, net.bn1, net.layer1]
+
+
+def fit(model, x_tr, y_tr, x_val, y_val, args, device, seed, epochs, lr, batch, augment, cosine, min_epochs=0,
+        wd=0.0, smoothing=0.0, freeze_epochs=0, train_batch=None):
+    """Train (AdamW; wd 0 = Adam); per-epoch log in eval mode on the un-jittered inputs `x_tr` / `x_val`.
+    train_batch(idx, gen) -> inputs replaces `x_tr[idx]` (+ light augmentation) when given (jitter / intensity).
+    freeze_epochs: conv1 + bn1 + layer1 frozen (no gradient, BatchNorm statistics fixed) for the first epochs.
+    smoothing: BCE targets y (1 - s) + s / 2 (the logged BCE always uses the true labels).
+    Returns (rows, p_val at the best val-BCE epoch >= min_epochs, p_val at the last epoch, best epoch)."""
     model.to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=0)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.01) if cosine else None
     gen = torch.Generator().manual_seed(seed)
-    yt = torch.from_numpy(y_tr.astype(np.float32))
+    yt = torch.from_numpy(y_tr.astype(np.float32)) * (1 - smoothing) + smoothing / 2
     rows, best, p_best, p_val, best_epoch = [], np.inf, None, None, -1
+    frozen = frozen_modules(model)
     for epoch in range(epochs):
+        freeze = epoch < freeze_epochs
+        for m in frozen:
+            for prm in m.parameters():
+                prm.requires_grad = not freeze
         model.train()
-        perm = torch.randperm(len(x_tr), generator=gen)
+        if freeze:
+            for m in frozen:
+                m.eval()
+        perm = torch.randperm(len(y_tr), generator=gen)
         tot, n = 0.0, 0
         for i in range(0, len(perm), batch):
             b = perm[i:i + batch]
             if len(b) < 2:          # BatchNorm (ResNet) cannot train on a batch of 1
                 continue
-            xb = light_augment(x_tr[b], gen) if augment else x_tr[b]
+            if train_batch is not None:
+                xb = train_batch(b, gen)
+            else:
+                xb = light_augment(x_tr[b], gen) if augment else x_tr[b]
             loss = F.binary_cross_entropy_with_logits(model(xb.to(device)).view(-1), yt[b].to(device))
             opt.zero_grad()
             loss.backward()
             opt.step()
             tot, n = tot + loss.item() * len(b), n + len(b)
-        row = dict(epoch=epoch, lr=opt.param_groups[0]["lr"], train_loss=tot / max(n, 1))
+        row = dict(epoch=epoch, lr=opt.param_groups[0]["lr"], train_loss=tot / max(n, 1), frozen=freeze)
         if sched:
             sched.step()
         p_tr = predict(model, x_tr, device)
@@ -188,6 +278,9 @@ def fit(model, x_tr, y_tr, x_val, y_val, args, device, seed, epochs, lr, batch, 
             if epoch >= min_epochs and vb < best:
                 best, p_best, best_epoch = vb, p_val, epoch
         rows.append(row)
+    for m in frozen:
+        for prm in m.parameters():
+            prm.requires_grad = True
     return rows, p_best, p_val, best_epoch
 
 
@@ -249,38 +342,61 @@ def run_variants(coh, X, M, args, device, out):
         v = parse_variant(name)
         xall = make_inputs(X, M, coh, v["size"], v["mask"])
         x_tr, x_val = xall[torch.from_numpy(tr)], xall[torch.from_numpy(va)]
-        for seed in args.seeds:
-            t0 = time.time()
-            seed_all(seed)
-            model = make_model(v["arch"], x_tr.shape[1], args.resnet_weights == "imagenet")
-            rows, p_best, p_last, ep = fit(model, x_tr, y[tr], x_val, y[va], args, device, seed, args.epochs, args.lr,
-                                           args.batch_size, augment=True, cosine=True, min_epochs=args.min_epochs)
-            h = pd.DataFrame(rows).assign(variant=name, seed=seed)
-            hist.append(h)
-            runs.append(dict(variant=name, seed=seed, best_epoch=ep, val_auroc_best=roc_auc_score(y[va], p_best),
-                             val_auroc_last=roc_auc_score(y[va], p_last), train_auroc_last=h.train_auroc.iloc[-1],
-                             val_p_sd_last=float(np.std(p_last))))
-            preds.append(pd.DataFrame(dict(variant=name, seed=seed, pid=coh.pid[va].to_numpy(), p_best=p_best,
-                                           p_last=p_last)))
-            print(f"\n{name} seed {seed} ({time.time() - t0:.0f} s): best val-BCE epoch {ep}, val AUROC best "
-                  f"{runs[-1]['val_auroc_best']:.3f} / last {runs[-1]['val_auroc_last']:.3f}", flush=True)
-            cols = ["epoch", "lr", "train_loss", "train_auroc", "train_p_sd", "val_bce", "val_auroc", "val_p_sd"]
-            print(h[cols].iloc[list(range(0, len(h), 5)) + [len(h) - 1]].drop_duplicates().round(4)
-                  .to_string(index=False))
-        p = pd.concat([q for q in preds if q.variant.iloc[0] == name])
-        e = p.groupby("pid")[["p_best", "p_last"]].mean().reindex(coh.pid[va])
-        r = pd.DataFrame([x for x in runs if x["variant"] == name])
-        summ.append(dict(variant=name, n_seeds=len(r), ens_val_auroc_best=roc_auc_score(y[va], e.p_best),
-                         ens_val_auroc_last=roc_auc_score(y[va], e.p_last), seed_val_auroc_best_mean=r.val_auroc_best.mean(),
-                         seed_val_auroc_last_mean=r.val_auroc_last.mean(), train_auroc_last_mean=r.train_auroc_last.mean(),
-                         ens_val_p_sd_last=float(e.p_last.std(ddof=0))))
-        pd.concat(hist).to_csv(os.path.join(out, "history.csv"), index=False)          # partial progress
+        for recipe in args.recipes:
+            rc = RECIPES[recipe]
+            if (rc["jitter"] or rc["intensity"]) and not v["size"]:
+                raise SystemExit(f"{recipe} needs a ROI variant (jitter of the ROI centre), not {name}")
+            epochs = args.epochs if rc["epochs"] is None else args.reg_epochs
+            train_batch = None
+            if rc["jitter"] or rc["intensity"]:
+                win, offs = make_windows(X[tr], None if M is None else M[tr], coh[tr].reset_index(drop=True),
+                                         v["size"], v["mask"], rc["jitter"])
+                train_batch = (lambda b, gen, win=win, offs=offs, rc=rc:
+                               jitter_batch(win, offs, b, v["size"], rc["jitter"], rc["intensity"], v["mask"], gen))
+            for seed in args.seeds:
+                t0 = time.time()
+                seed_all(seed)
+                model = make_model(v["arch"], x_tr.shape[1], args.resnet_weights == "imagenet", rc["dropout"])
+                rows, p_best, p_last, ep = fit(model, x_tr, y[tr], x_val, y[va], args, device, seed, epochs, args.lr,
+                                               args.batch_size, augment=True, cosine=True, min_epochs=args.min_epochs,
+                                               wd=rc["wd"], smoothing=rc["smoothing"],
+                                               freeze_epochs=rc["freeze_epochs"], train_batch=train_batch)
+                h = pd.DataFrame(rows).assign(variant=name, recipe=recipe, seed=seed)
+                hist.append(h)
+                runs.append(dict(variant=name, recipe=recipe, seed=seed, epochs=epochs, best_epoch=ep,
+                                 val_auroc_best=roc_auc_score(y[va], p_best), val_auroc_last=roc_auc_score(y[va], p_last),
+                                 train_auroc_last=h.train_auroc.iloc[-1], val_p_sd_last=float(np.std(p_last))))
+                preds.append(pd.DataFrame(dict(variant=name, recipe=recipe, seed=seed, pid=coh.pid[va].to_numpy(),
+                                               p_best=p_best, p_last=p_last)))
+                print(f"\n{name} {recipe} seed {seed} ({time.time() - t0:.0f} s): best val-BCE epoch {ep}, val AUROC "
+                      f"best {runs[-1]['val_auroc_best']:.3f} / last {runs[-1]['val_auroc_last']:.3f}", flush=True)
+                cols = ["epoch", "lr", "frozen", "train_loss", "train_auroc", "train_p_sd", "val_bce", "val_auroc",
+                        "val_p_sd"]
+                step = 5 if epochs > 15 else 1
+                print(h[cols].iloc[list(range(0, len(h), step)) + [len(h) - 1]].drop_duplicates().round(4)
+                      .to_string(index=False))
+            p = pd.concat([q for q in preds if (q.variant.iloc[0], q.recipe.iloc[0]) == (name, recipe)])
+            e = p.groupby("pid")[["p_best", "p_last"]].mean().reindex(coh.pid[va])
+            r = pd.DataFrame([x for x in runs if (x["variant"], x["recipe"]) == (name, recipe)])
+            summ.append(dict(variant=name, recipe=recipe, epochs=epochs, n_seeds=len(r),
+                             ens_val_auroc_best=roc_auc_score(y[va], e.p_best),
+                             ens_val_auroc_last=roc_auc_score(y[va], e.p_last),
+                             seed_val_auroc_best_mean=r.val_auroc_best.mean(),
+                             seed_val_auroc_last_mean=r.val_auroc_last.mean(), seed_val_auroc_last_sd=r.val_auroc_last.std(),
+                             train_auroc_last_mean=r.train_auroc_last.mean(),
+                             ens_val_p_sd_last=float(e.p_last.std(ddof=0))))
+            pd.concat(hist).to_csv(os.path.join(out, "history.csv"), index=False)          # partial progress
     pd.DataFrame(runs).to_csv(os.path.join(out, "runs.csv"), index=False)
     pd.concat(preds).to_csv(os.path.join(out, "predictions_val.csv"), index=False)
     s = pd.DataFrame(summ)
+    s["simplicity"] = s.recipe.map(SIMPLICITY.index)
+    s = s.sort_values(["ens_val_auroc_last", "simplicity"], ascending=[False, True]).reset_index(drop=True)
+    s["rank_last"] = np.arange(1, len(s) + 1)
     s.to_csv(os.path.join(out, "summary.csv"), index=False)
-    print("\nval AUROC of the 3-seed ensemble (val only; epochs chosen on val BCE -> 'best' is optimistic):")
-    print(s.round(3).to_string(index=False))
+    print("\nval AUROC of the seed ensemble (val only). Selection criterion fixed 2026-12-24: highest "
+          "ens_val_auroc_last (fixed training schedule, no epoch chosen on val); ties -> simplest recipe "
+          f"({' < '.join(SIMPLICITY)}). 'best' (epoch chosen on val BCE) is optimistic, reported only:")
+    print(s.drop(columns="simplicity").round(3).to_string(index=False))
 
 
 # %%
@@ -297,6 +413,9 @@ def main(argv=None):
     ap.add_argument("--skip-overfit-gate", action="store_true",
                     help="run the overfitting test and report it, but never stop before the variants")
     ap.add_argument("--variants", nargs="*", default=[])
+    ap.add_argument("--recipes", nargs="+", default=["base"], choices=list(RECIPES),
+                    help="training recipes applied to every variant (see RECIPES)")
+    ap.add_argument("--reg-epochs", type=int, default=12, help="epochs of the reg_* recipes (fixed 2026-12-24)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--min-epochs", type=int, default=5, help="first epoch eligible as 'best' (val BCE)")

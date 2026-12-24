@@ -9,9 +9,9 @@ GRAY_MEAN, GRAY_STD = 0.449, 0.226      # mean of the ImageNet RGB means / stds
 class ResNet18In(nn.Module):
     """ResNet18 with conv1 for `in_ch` channels and one logit. With ImageNet weights, conv1 is initialised with the
     mean of its RGB filters replicated over the input channels; inputs (min-max [0, 1]) are standardised with the
-    ImageNet gray mean / std inside the model."""
+    ImageNet gray mean / std inside the model. dropout > 0: Dropout before the final linear layer."""
 
-    def __init__(self, in_ch=9, pretrained=True):
+    def __init__(self, in_ch=9, pretrained=True, dropout=0.0):
         super().__init__()
         weights = torchvision.models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
         net = torchvision.models.resnet18(weights=weights)
@@ -22,7 +22,8 @@ class ResNet18In(nn.Module):
             with torch.no_grad():
                 conv.weight.copy_(old.weight.mean(dim=1, keepdim=True).repeat(1, in_ch, 1, 1))
         net.conv1 = conv
-        net.fc = nn.Linear(net.fc.in_features, 1)
+        fc = nn.Linear(net.fc.in_features, 1)
+        net.fc = nn.Sequential(nn.Dropout(dropout), fc) if dropout > 0 else fc
         self.net = net
 
     def forward(self, x):

@@ -53,7 +53,8 @@ def test_checks_and_variants(data):
     o = pd.read_csv(out / "overfit_summary.csv")
     assert o.n.iloc[0] == 32 and o.passed.all()
     s = pd.read_csv(out / "summary.csv")
-    assert list(s.variant) == ["roi8_cbmscnn", "roi8_resnet18_mask", "full_cbmscnn"]
+    assert sorted(s.variant) == sorted(["roi8_cbmscnn", "roi8_resnet18_mask", "full_cbmscnn"])
+    assert (s.recipe == "base").all() and list(s.rank_last) == [1, 2, 3]
     assert s.ens_val_auroc_last.between(0, 1).all() and (s.n_seeds == 2).all()
     h = pd.read_csv(out / "history.csv")
     for c in ("train_auroc", "train_p_sd", "val_auroc", "val_p_sd"):
@@ -105,3 +106,54 @@ def test_skip_overfit_gate_runs_the_variants(data, capsys):
     o = pd.read_csv(out / "overfit_summary.csv")
     assert set(o.model) == {"cbmscnn", "resnet18"} and not o.passed.any()
     assert "not passed by cbmscnn, resnet18 (--skip-overfit-gate)" in capsys.readouterr().out
+
+
+def test_recipes(data):
+    rc = run(data, "r", "--variants", "roi8_resnet18", "--recipes", "base", "reg_short", "reg_strong", "reg_freeze",
+             "reg_smooth", "--seeds", "0", "1", "--epochs", "2", "--reg-epochs", "4", "--min-epochs", "0")
+    out = data / "res" / "05c_diagnose_recipe" / "r"
+    assert rc == 0
+    s = pd.read_csv(out / "summary.csv")
+    assert set(s.recipe) == set(step05c.RECIPES) and (s.n_seeds == 2).all()
+    assert s.set_index("recipe").epochs.to_dict() == dict(base=2, reg_short=4, reg_strong=4, reg_freeze=4, reg_smooth=4)
+    # ranking: by ensemble AUROC at the last epoch, ties -> simplest recipe
+    key = list(zip(-s.ens_val_auroc_last.round(12), s.recipe.map(step05c.SIMPLICITY.index)))
+    assert key == sorted(key) and list(s.rank_last) == list(range(1, 6))
+    h = pd.read_csv(out / "history.csv")
+    fr = h[h.recipe == "reg_freeze"].groupby("epoch").frozen.first()
+    assert fr.tolist() == [True, True, True, False]
+    assert not h[h.recipe != "reg_freeze"].frozen.any()
+
+
+def test_freeze_keeps_early_layers_and_smoothing_targets(data):
+    import torch
+    torch.manual_seed(0)
+    m = step05c.make_model("resnet18", 9, False, dropout=0.5)
+    assert isinstance(m.net.fc, torch.nn.Sequential) and m.net.fc[0].p == 0.5
+    w0, l4 = m.net.conv1.weight.detach().clone(), m.net.layer4[0].conv1.weight.detach().clone()
+    rm = m.net.bn1.running_mean.clone()
+    x = torch.rand(8, 9, 16, 16)
+    y = np.array([0, 1] * 4)
+    rows, *_ = step05c.fit(m, x, y, None, None, None, torch.device("cpu"), 0, 1, 1e-2, 4, augment=False,
+                           cosine=False, wd=1e-3, smoothing=0.1, freeze_epochs=1)
+    assert torch.equal(m.net.conv1.weight, w0) and torch.equal(m.net.bn1.running_mean, rm)
+    assert not torch.equal(m.net.layer4[0].conv1.weight, l4)
+    assert all(p.requires_grad for p in m.parameters())             # unfrozen again afterwards
+
+
+def test_jitter_windows():
+    import torch
+    rng = np.random.default_rng(0)
+    X = rng.random((3, 9, 32, 32)).astype(np.float32)
+    coh = pd.DataFrame(dict(cy=[16.0, 2.0, 30.0], cx=[16.0, 29.0, 3.0]))
+    base = step05c.make_inputs(X, None, coh, 12, False)
+    win, offs = step05c.make_windows(X, None, coh, 12, False, 4)
+    assert win.shape == (3, 9, 20, 20)
+    for i in range(3):                                              # the un-jittered window is the ROI window
+        oy, ox = offs[i]
+        np.testing.assert_allclose(step05c.minmax(win[i][:, oy:oy + 12, ox:ox + 12], False), base[i].numpy())
+    g = torch.Generator().manual_seed(0)
+    b = step05c.jitter_batch(win, offs, torch.arange(3), 12, 4, 0.1, False, g)
+    assert b.shape == (3, 9, 12, 12) and b.max() <= 1.1 + 1e-6 and b.min() >= 0
+    same = step05c.jitter_batch(win, offs, torch.arange(3), 12, 0, 0.0, False, torch.Generator().manual_seed(1))
+    assert same.shape == base.shape                                 # no jitter: only flips / rot90 of the ROI
