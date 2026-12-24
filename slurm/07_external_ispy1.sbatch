@@ -9,7 +9,7 @@
 #     mkdir -p slurm/logs
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/07_external_ispy1.sbatch
 # Optional: RUN_NAME (default final), EVAL06 (default results/06_evaluate/final), COHORT, TEACHER, STUDENT, CONTROL,
-# CROP, META, WEIGHTS, REASON (for --additional-run-reason), EXTRA. The conda python is called directly.
+# CROP, CROP1 (I-SPY1 crop root; default: found from its masks), META, WEIGHTS, REASON (for --additional-run-reason), EXTRA. The conda python is called directly.
 #SBATCH --job-name=07_ispy1
 #SBATCH --nodelist=node101
 #SBATCH --cpus-per-task=4
@@ -45,13 +45,16 @@ if [ -z "$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit)" ]; then
     echo "=== unpacking $ZIP -> $CROP/spy1"
     mkdir -p "$CROP/spy1" && unzip -q -n "$ZIP" -d "$CROP/spy1"
 fi
-echo "I-SPY1 crop files: $(find "$CROP" -name 'ISPY1_*_vis1_*.nii.gz' | wc -l)"
+# I-SPY1 crop root = parent of the folder holding the I-SPY1 masks (the I-SPY2 crop may also hold I-SPY1 DCE files
+# named ISPY1_*_spy2_*: scanning only the I-SPY1 root avoids them; index_crop also prefers the _spy1_ copy)
+CROP1=${CROP1:-$(dirname "$(dirname "$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit)")")}
+echo "I-SPY1 crop root: $CROP1 ($(find "$CROP1" -name 'ISPY1_*_vis1_*.nii.gz' | wc -l) files); ISPY1 files named _spy2_ under $CROP: $(find "$CROP" -name 'ISPY1_*_spy2_*' | wc -l)"
 
 echo "=== 02c --dataset spy1 -> $T1"
-"$PY" scripts/02c_tensors_breastdcedl.py --dataset spy1 --crop "$CROP" --out "$T1" --meta "$META" --workers 4 \
+"$PY" scripts/02c_tensors_breastdcedl.py --dataset spy1 --crop "$CROP1" --out "$T1" --meta "$META" --workers 4 \
     --run-name ispy1 || echo "WARNING: 02c reported failed I-SPY1 patients (excluded and listed by 07)"
 echo "=== 02d --dataset spy1 -> $M1"
-"$PY" scripts/02d_t0_masks.py --dataset spy1 --crop "$CROP" --tensors "$T1" --meta "$META" --out "$M1" \
+"$PY" scripts/02d_t0_masks.py --dataset spy1 --crop "$CROP1" --tensors "$T1" --meta "$META" --out "$M1" \
     --workers 4 --run-name ispy1 || echo "WARNING: 02d reported failed I-SPY1 masks (excluded and listed by 07)"
 
 REASONARG=()

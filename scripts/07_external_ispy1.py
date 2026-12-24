@@ -15,8 +15,9 @@
 # Clinical variables: I-SPY1 has no menopause (100 % missing) -> imputed with the I-SPY2 TRAIN mode; the other
 # variables with missing values are imputed with the I-SPY2 train median (as the step-04 pipeline imputers, whose
 # fitted statistics are checked to be equal). Imputation is written to imputation.csv and printed. Because menopause
-# is constant in I-SPY1, its coefficient only shifts the intercept (no effect on AUROC; it can affect calibration and
-# the thresholded metrics).
+# is constant in I-SPY1, its coefficient only shifts the clinical logit by a constant: no effect on the AUROC of (a),
+# (b) and of the logit-scale fusions (c-f, mean logit or val-fitted), but it does affect (h) (a * p_clin + (1 - a) *
+# p_cnn is not invariant to a logit shift), calibration and the thresholded metrics.
 # Reproduction check (always): the frozen models are re-applied to the I-SPY2 val patients and must reproduce the
 # step-06 val predictions (max |diff| <= --check-tol), so I-SPY1 sees exactly the models of step 06.
 # Patients without an ok T0 tensor / mask are excluded and listed (excluded.csv). Subtypes from the cohort column.
@@ -190,14 +191,20 @@ def main(argv=None):
     ap.add_argument("--ispy2-masks", required=True, help="I-SPY2 T0 masks (reproduction check on val)")
     ap.add_argument("--weights", required=True, help="CBMS CNN state_dict (weights.pt)")
     ap.add_argument("--check-tol", type=float, default=1e-4)
-    ap.add_argument("--n-boot", type=int, default=2000)
-    ap.add_argument("--calibration-bins", type=int, default=5)
+    ap.add_argument("--n-boot", type=int, default=None, help="default: as the step-06 run")
+    ap.add_argument("--calibration-bins", type=int, default=None, help="default: as the step-06 run")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--additional-run-reason", default="")
     ap.add_argument("--run-name", default="final")
     ap.add_argument("--results", default="results")
-    ap.add_argument("--seed", type=int, default=0, help="bootstrap seed")
+    ap.add_argument("--seed", type=int, default=None, help="bootstrap seed (default: as the step-06 run)")
     args = ap.parse_args(argv)
+    cfg06 = read_json(os.path.join(args.eval06, "config.json"))
+    for k in ("n_boot", "calibration_bins", "seed"):        # same metrics as step 06 by construction
+        if getattr(args, k) is None:
+            setattr(args, k, cfg06[k])
+        elif getattr(args, k) != cfg06[k]:
+            raise SystemExit(f"--{k.replace('_', '-')} {getattr(args, k)} differs from the step-06 run ({cfg06[k]})")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -214,7 +221,6 @@ def main(argv=None):
         raise SystemExit(f"step 07 already ran ({', '.join(others)}): give --additional-run-reason")
 
     # frozen I-SPY2 artefacts
-    cfg06 = read_json(os.path.join(args.eval06, "config.json"))
     for k, path in (("student", os.path.join(args.student, "predictions_ensemble.csv")),
                     ("control", os.path.join(args.control, "predictions_ensemble.csv"))):
         if md5(path) != cfg06["md5"][k]:
@@ -239,7 +245,7 @@ def main(argv=None):
     print(imput.round(3).to_string(index=False))
     print(f"menopause: {imput.set_index('variable').frac_missing['menopause']:.0%} missing in I-SPY1 -> imputed with the "
           f"I-SPY2 train mode = {imput.set_index('variable').value['menopause']:g} (constant: shifts the clinical "
-          "intercept only; AUROC unaffected, calibration / thresholds can be)")
+          "logit only; AUROC of a, b, c-f unaffected; h, calibration and thresholds can be)")
 
     # reproduction check on I-SPY2 val
     pred06 = pd.read_csv(os.path.join(args.eval06, "predictions.csv"))
@@ -256,8 +262,13 @@ def main(argv=None):
 
     # I-SPY1
     frame, excl = roi_frame(ext.pid.tolist(), args.tensors, args.masks)
+    excl = excl.merge(ext[["pid", "pCR", "subtype"]], on="pid", how="left")
     for r in excl.itertuples():
-        print(f"EXCLUDED {r.pid}: {r.reason}")
+        print(f"EXCLUDED {r.pid} (pCR {r.pCR}, {r.subtype}): {r.reason}")
+    if len(excl):
+        inc = ext[~ext.pid.isin(excl.pid)]
+        print(f"pCR rate: included {inc.pCR.mean():.3f} (n={len(inc)}) vs excluded {excl.pCR.mean():.3f} "
+              f"(n={len(excl)})")
     for r in frame[frame.roi_fallback == 1].itertuples():
         print(f"WARNING: {r.pid}: empty central-slice mask, ROI on the crop centre (roi_fallback=1)")
     ext = ext[ext.pid.isin(frame.pid)].reset_index(drop=True)

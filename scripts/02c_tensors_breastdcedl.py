@@ -60,7 +60,7 @@ def main(argv=None):
             raise SystemExit(f"not {args.dataset} patients of the metadata: {sorted(unknown)}")
         meta = meta[meta.pid.isin(args.pids)]
     meta = meta.sort_values("pid").head(args.limit) if args.limit else meta.sort_values("pid")
-    crop = index_crop(args.crop)
+    crop = index_crop(args.crop, dataset=args.dataset)
     if not set(meta.pid) & set(crop):
         raise SystemExit(f"no <pid>_spy[12]_vis1_*.nii.gz of these patients under {args.crop}")
 
@@ -76,6 +76,11 @@ def main(argv=None):
     idx_path = os.path.join(args.out, "tensors_index.csv")
     done = set()
     if os.path.exists(idx_path):
+        allmeta = pd.read_csv(args.meta)
+        foreign = set(pd.read_csv(idx_path).pid) & set(allmeta.pid[allmeta.dataset != args.dataset])
+        if foreign:
+            raise SystemExit(f"{idx_path} holds {len(foreign)} patients of another dataset: use a separate --out "
+                             f"for --dataset {args.dataset}")
         t0 = pd.read_csv(idx_path).query("visit == 'T0' and status == 'ok'")
         ours = t0.source == "breastdcedl" if "source" in t0 else pd.Series(False, index=t0.index)
         other = set(t0[~ours].pid) & set(meta.pid)
