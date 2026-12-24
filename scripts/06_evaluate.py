@@ -180,7 +180,8 @@ def load_teacher(run):
 
 SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr", "batch_size", "max_epochs",
                  "patience", "lr_patience", "min_delta", "t0_source", "stop_metric", "min_epochs", "arch", "recipe",
-                 "roi_size", "reg_epochs", "base_epochs", "resnet_weights", "masks"]
+                 "roi_size", "reg_epochs", "base_epochs", "resnet_weights", "masks", "recipe_params"]
+SAME_MD5 = ["index", "masks_index", "recipes_script"]
 
 
 def load_student(run, teacher_run, feature_set, cohort_md5):
@@ -347,7 +348,8 @@ def main(argv=None):
     student, scfg = load_student(args.student, args.teacher, "full", cohort_md5)
     control, ccfg = load_student(args.control, args.teacher, "clinical_emb", cohort_md5)
     diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
-    if diff or scfg["md5"].get("index") != ccfg["md5"].get("index"):
+    diff += [f"md5 {k}" for k in SAME_MD5 if scfg["md5"].get(k) != ccfg["md5"].get(k)]
+    if diff:
         raise SystemExit(f"main and control students differ in more than the teacher: {diff or ['tensors index']}")
     index_path = os.path.join(args.tensors, "tensors_index.csv")
     if md5(index_path) != scfg["md5"].get("index"):

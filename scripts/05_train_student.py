@@ -290,7 +290,7 @@ def train_resnet(lam, seed, data, args, device):
     gen = torch.Generator().manual_seed(seed)
     y_lab = y_tr * (1 - rc["smoothing"]) + rc["smoothing"] / 2
     frozen, rows, y_np = step05c.frozen_modules(model), [], y_tr.numpy()
-    bs = args.batch_size or 16
+    bs = args.batch_size
     for epoch in range(epochs):
         freeze = epoch < rc["freeze_epochs"]
         for m in frozen:
@@ -409,6 +409,8 @@ def main(argv=None):
             raise SystemExit("--arch resnet18 needs --recipe and --masks (02d)")
         if args.init == "cbms" or args.reference_weights:
             raise SystemExit("--init cbms / --reference-weights are for --arch cbmscnn only")
+        if args.batch_size is None:
+            args.batch_size = 16          # as 05c
     elif args.batch_size is None:
         args.batch_size = 8
     torch.backends.cudnn.benchmark = False
@@ -471,6 +473,15 @@ def main(argv=None):
                teacher_selected_C=tcfg.get("feature_sets", {}).get(args.teacher_feature_set, {}).get("selected_C"),
                md5=dict(cohort=md5(args.cohort), teacher_targets=md5(tpath),
                         index=md5(os.path.join(args.tensors, "tensors_index.csv"))))
+    if args.arch == "resnet18":
+        import torchvision
+        cfg["torchvision"] = torchvision.__version__
+        cfg["recipe_params"] = step05c.RECIPES[args.recipe]
+        cfg["md5"]["masks_index"] = md5(os.path.join(args.masks, "masks_index.csv"))
+        cfg["md5"]["recipes_script"] = md5(_spec05c.origin)
+        cfg["runs_columns_note"] = ("resnet18: fixed schedule, runs.csv best_epoch / best_val_auroc = LAST epoch; "
+                                    "history train_bce = label term against the (smoothed) recipe labels, "
+                                    "train_eval_bce = BCE against the true labels")
     if cfg["teacher_index_md5"] and cfg["teacher_index_md5"] != cfg["md5"]["index"]:
         print("WARNING: tensors_index.csv differs from the one the teacher run read (md5)")
     with open(os.path.join(out, "config.json"), "w") as f:

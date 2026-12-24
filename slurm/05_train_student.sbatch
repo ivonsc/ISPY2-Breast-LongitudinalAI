@@ -34,6 +34,8 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8     # deterministic cuBLAS (with torch.us
 
 echo "Job ${SLURM_JOB_ID:-local} on $(hostname) | $(date) | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
 "$PY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
+export TORCH_HOME=${TORCH_HOME:-$HOME/.cache/torch}   # ImageNet ResNet18 weights cached here (fetched once)
+"$PY" -c "import torchvision; torchvision.models.resnet18(weights='IMAGENET1K_V1'); print('ImageNet weights OK in', '$TORCH_HOME')"
 for f in "$COHORT" "$TEACHER/config.json" "$TEACHER/$TEACHER_FS/targets_train.csv" "$TENSORS/tensors_index.csv" \
          "$MASKS/masks_index.csv"; do
     [ -f "$f" ] || { echo "missing $f"; exit 1; }

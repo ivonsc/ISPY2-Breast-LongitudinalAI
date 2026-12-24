@@ -198,7 +198,8 @@ def test_resnet18_student_fixed_schedule(data, capsys):
     last = h.groupby(["lam", "seed"]).val_auroc.last().reset_index()
     np.testing.assert_allclose(r.sort_values(["lam", "seed"]).best_val_auroc, last.sort_values(["lam", "seed"]).val_auroc)
     cfg = json.loads((out / "config.json").read_text())
-    assert cfg["arch"] == "resnet18" and cfg["recipe"] == "reg_strong" and cfg["batch_size"] is None
+    assert cfg["arch"] == "resnet18" and cfg["recipe"] == "reg_strong" and cfg["batch_size"] == 16
+    assert cfg["recipe_params"]["jitter"] == 8 and "masks_index" in cfg["md5"]
     assert "roi_fallback=1" in capsys.readouterr().out
     p = pd.read_csv(out / "predictions.csv")
     assert set(p.split) == {"val", "test"} and p.p_student.between(0, 1).all()
