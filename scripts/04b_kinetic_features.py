@@ -34,7 +34,7 @@ VISITS = ["T0", "T1", "T2", "T3"]
 LATER = VISITS[1:]
 FEATS = ["PE", "LE", "SER"]
 KIN = ([f"{f}_{v}" for v in VISITS for f in FEATS] + [f"d{f}_{v}" for v in LATER for f in FEATS])
-FLAGS = [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan")]
+FLAGS = ["kin_nan_T0"] + [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan")]
 SER_EPS = 1e-3
 
 
@@ -65,6 +65,7 @@ def build(coh, index, vm, args):
         m0 = np.load(os.path.join(args.t0_masks, f"{pid}_T0_mask.npy"))
         for f, v in kinetics(x0, m0).items():
             r[f"{f}_T0"] = v
+        r["kin_nan_T0"] = int(np.isnan(r["PE_T0"]))         # e.g. empty central-slice T0 mask (02d roi_fallback)
         for v in LATER:
             present = (pid, v) in idx.index
             r[f"missing_{v}"] = int(not present)
@@ -78,8 +79,9 @@ def build(coh, index, vm, args):
                     mrow = vm.loc[(pid, v)]
                     x = np.load(os.path.join(args.tensors, f"{pid}_{v}.npy"))
                     m = np.load(os.path.join(args.visit_masks, f"{pid}_{v}_mask.npy"))
-                    if m.shape != x.shape[1:]:
-                        raise SystemExit(f"{pid} {v}: mask {m.shape} != tensor {x.shape[1:]}")
+                    if m.shape != x.shape[1:] or int(mrow.z_center) != int(idx.loc[(pid, v)].z_center):
+                        raise SystemExit(f"{pid} {v}: 02e mask (shape {m.shape}, z {mrow.z_center}) does not match "
+                                         f"the tensor (shape {x.shape[1:]}, z {idx.loc[(pid, v)].z_center}): rerun 02e")
                     k = kinetics(x, m)
                     r[f"voi_fallback_{v}"] = int(mrow.voi_fallback)
                     r[f"clamped_{v}"] = int(mrow.clamped)
@@ -124,6 +126,8 @@ def main(argv=None):
                          f"{problems[:3]}: rerun 02e, or --allow-missing-masks")
     for p in problems:
         print(f"WARNING: {p[0]} {p[1]}: no 02e mask -> kin_nan")
+    for p in df.pid[df.kin_nan_T0 == 1]:
+        print(f"WARNING: {p}: T0 kinetics NaN (empty central-slice T0 mask): kin_nan_T0 = 1, imputed downstream")
 
     out = os.path.join(args.results, "04b_kinetic_features", args.run_name)
     os.makedirs(out, exist_ok=True)

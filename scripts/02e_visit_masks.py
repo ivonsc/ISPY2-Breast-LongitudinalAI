@@ -8,9 +8,9 @@
 # mask exactly (checked on ACRIN-6698-102212 T0-T3: same n_slices, ftv_voxels and centre-slice mask). Every visit is
 # checked against its index row: n_slices, ftv_voxels, z_start / z_end, H x W of the tensor; a mismatch is an error
 # (the visit gets no mask; never silently realigned).
-# ROI centre per visit (for the longitudinal CNN): centroid of the centre-slice tumour mask; if it is empty (e.g.
-# voi_fallback visits, FTV < 0.5 ml), the centre of the VOI box on that slice (roi_centre = voi_centre); if there is
-# no VOI either, the image centre (image_centre). The flags voi_fallback (index slice_rule) and clamped (index
+# ROI centre per visit (for the longitudinal CNN): centroid of the centre-slice tumour mask; for voi_fallback visits
+# (FTV < 0.5 ml, where the few mask voxels may be spurious, e.g. a skin-edge spot) or an empty slice, the centre of the
+# VOI box on that slice (roi_centre = voi_centre); if there is no VOI either, the image centre (image_centre). The flags voi_fallback (index slice_rule) and clamped (index
 # phase_source) are copied for the kinetic features / CNN.
 #
 # Usage (rdlab login node: internet; or a node with internet):
@@ -73,9 +73,9 @@ def one_visit(seg_folder, row, out):
         m = mask[z].astype(np.uint8)
         np.save(os.path.join(out, f"{r['pid']}_{r['visit']}_mask.npy"), m)
         r.update(h=m.shape[0], w=m.shape[1], area_px=int(m.sum()), has_voi=int(voi is not None))
-        if m.any():
+        if m.any() and not (r["voi_fallback"] and voi is not None and voi[z].any()):
             (r["cy"], r["cx"]), r["roi_centre"] = centroid(m), "mask_centroid"
-        elif voi is not None and voi[z].any():
+        elif voi is not None and voi[z].any():      # empty slice, or voi_fallback (a few voxels may be spurious)
             (r["cy"], r["cx"]), r["roi_centre"] = centroid(voi[z]), "voi_centre"
         else:
             r["cy"], r["cx"], r["roi_centre"] = (m.shape[0] - 1) / 2, (m.shape[1] - 1) / 2, "image_centre"

@@ -87,3 +87,20 @@ def test_visit_roi_resample():
     assert r.shape == (2, 8, 8) and pad == 0 and r.min() >= 0 and r.max() <= 1
     r, pad = step04c.visit_roi(x, 10, 10, 0.25, 8)                                # 5 px image -> padded
     assert pad > 0.5
+
+
+def test_t0_only_ignores_later_visits(data):
+    """Changing every T1-T3 tensor and T1-T3 kinetic value leaves the t0_only teacher unchanged."""
+    from test_kinetic_features import run04b
+    run04b(data)
+    kin = data / "res" / "04b_kinetic_features" / "default" / "kinetic_features.csv"
+    a = run(data, "a", "--feature-sets", "t0_only", "--kinetic", str(kin))
+    for f in (data / "tens").glob("*_T[123].npy"):
+        np.save(f, np.load(f)[::-1].copy() * 3)
+    k = pd.read_csv(kin)
+    later = [c for c in k if c.endswith(("_T1", "_T2", "_T3")) and not c.startswith("missing_")]
+    k[later] = k[later] * 2 + 1
+    k.to_csv(kin, index=False)
+    b = run(data, "b", "--feature-sets", "t0_only", "--kinetic", str(kin))
+    pa, pb = (pd.read_csv(x / "t0_only" / "predictions.csv") for x in (a, b))
+    np.testing.assert_allclose(pa.p_teacher, pb.p_teacher, atol=1e-6)

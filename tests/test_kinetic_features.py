@@ -37,7 +37,8 @@ def _visit_data(root):
     """Tensors + 02d / 02e masks for the fake teacher data (index rows already there)."""
     rng = np.random.default_rng(1)
     idx = pd.read_csv(root / "tens" / "tensors_index.csv")
-    idx["slice_rule"], idx["phase_source"] = "mask_midpoint", "metadata"
+    idx["slice_rule"], idx["phase_source"], idx["z_center"] = "mask_midpoint", "metadata", 0
+    idx.to_csv(root / "tens" / "tensors_index.csv", index=False)
     (root / "m0").mkdir()
     (root / "vm").mkdir()
     rows = []
@@ -54,7 +55,7 @@ def _visit_data(root):
             empty = len(rows) == 0
             np.save(root / "vm" / f"{r.pid}_{r.visit}_mask.npy", m * (not empty))
             rows.append(dict(pid=r.pid, visit=r.visit, voi_fallback=int(empty), clamped=int(len(rows) == 1),
-                             status="ok"))
+                             z_center=0, status="ok"))
     pd.DataFrame(rows).to_csv(root / "vm" / "visit_masks.csv", index=False)
     pd.DataFrame(dict(pid=idx[idx.visit == "T0"].pid, status="ok")).to_csv(root / "m0" / "masks_index.csv",
                                                                          index=False)

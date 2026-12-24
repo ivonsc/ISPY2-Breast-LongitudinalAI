@@ -365,6 +365,8 @@ def main(argv=None):
         v2cfg = read_json(os.path.join(args.teacher_v2, "config.json"))
         if v2cfg.get("md5", {}).get("cohort") != cohort_md5:
             raise SystemExit(f"--cohort is not the cohort {args.teacher_v2} was trained with (md5)")
+        if args.student_teacher and os.path.realpath(args.teacher_v2) != os.path.realpath(args.student_teacher):
+            raise SystemExit(f"--teacher-v2 {args.teacher_v2} is not the students' teacher run {args.student_teacher}")
         pv = pd.read_csv(os.path.join(args.teacher_v2, "longitudinal", "predictions.csv"))
         v2 = pv[pv.split.isin(["val", "test"])].set_index("pid").p_teacher
         models.insert([m[0] for m in models].index("g") + 1, G2)
@@ -429,6 +431,8 @@ def main(argv=None):
                    cohort=cohort_md5, weights=md5(args.weights), index=md5(index_path),
                    **{f"teacher_{fs}": md5(os.path.join(args.teacher, fs, "predictions.csv"))
                       for fs in ("clinical", "clinical_emb", "full")},
+                   **({"teacher_v2": md5(os.path.join(args.teacher_v2, "longitudinal", "predictions.csv"))}
+                      if args.teacher_v2 else {}),
                    student=md5(os.path.join(args.student, "predictions_ensemble.csv")),
                    control=md5(os.path.join(args.control, "predictions_ensemble.csv"))))
     os.makedirs(out)

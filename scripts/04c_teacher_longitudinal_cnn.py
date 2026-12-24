@@ -8,7 +8,7 @@
 # (padding with the channel minimum if the window leaves the image). A visit without a tensor is absent (mask);
 # visits whose phases were `clamped` are dropped as images by default (--clamped drop; CLAUDE.md rule), their FTV
 # and kinetic flags stay in the tabular branch.
-# Visit fusion (--fusion): attention (masked softmax over the present visits of a learnt score of each visit embedding
+# Visit fusion (--fusion; attention FIXED a priori 2026-12-24, concat = sensitivity only, never chosen on val): attention (masked softmax over the present visits of a learnt score of each visit embedding
 # + a visit-position embedding; default) or concat (the 4 visit embeddings, zero for absent visits, + presence mask).
 # Tabular branch: clinical (6), FTV features of step 04, and kinetic features + flags of 04b (if --kinetic); median
 # imputation + standardisation fitted on the training part only (per fold). Head: dropout + linear on [visits, tab].
@@ -129,6 +129,8 @@ def build_rois(coh, index, t0mi, vm, meta, args):
                 raise SystemExit(f"{pid} {v}: tensor but no ok 02e mask (rerun 02e)")
             else:
                 m, row = vm.loc[(pid, v)], idx.loc[(pid, v)]
+                if int(m.z_center) != int(row.z_center):
+                    raise SystemExit(f"{pid} {v}: 02e mask z {m.z_center} != tensor z {row.z_center} (rerun 02e)")
                 if args.clamped == "drop" and int(m.clamped):
                     r["dropped"] = "clamped"
                 else:
@@ -238,9 +240,11 @@ def fit_predict(X, P, D, y, tr, pred_sets, cols, args, device, seed, log):
 
 
 def metrics_row(name, y, p, seed):
+    """AUROC [CI], Brier, SD and mean p (checks that the balanced CNN sits near the 50 % prior assumed by the step-05
+    prior shift)."""
     lo, hi = bootstrap_ci(y, p, seed=seed)
     return dict(split=name, n=len(y), n_pcr=int(y.sum()), auroc=roc_auc_score(y, p), auroc_ci_low=lo,
-                auroc_ci_high=hi, brier=brier_score_loss(y, p), p_sd=float(np.std(p)))
+                auroc_ci_high=hi, brier=brier_score_loss(y, p), p_sd=float(np.std(p)), p_mean=float(np.mean(p)))
 
 
 # %%
@@ -301,6 +305,9 @@ def main(argv=None):
     if args.kinetic:
         kin = pd.read_csv(args.kinetic)
         kin_cols = [c for c in kin if c != "pid" and not c.startswith("missing_")]
+        chk = D[["pid"] + step04.MISSING].merge(kin[["pid"] + step04.MISSING], on="pid", suffixes=("", "_k"))
+        if len(chk) != len(D) or any((chk[c] != chk[c + "_k"]).any() for c in step04.MISSING):
+            raise SystemExit(f"{args.kinetic}: patients or absent visits differ from the tensor index (rerun 04b)")
         D = D.merge(kin[["pid"] + kin_cols], on="pid", validate="1:1")
     t0 = time.time()
     X, present, rois = build_rois(coh, index, t0mi, vm, meta, args)
@@ -344,7 +351,11 @@ def main(argv=None):
         m = pd.DataFrame([metrics_row("train_oof", y[tr], p_oof, args.seed), metrics_row("val", y[va], p_val, args.seed)])
         m.to_csv(os.path.join(d, "metrics.csv"), index=False)
         pd.DataFrame(log).to_csv(os.path.join(d, "history.csv"), index=False)
+        if abs(m.p_mean[0] - 0.5) > 0.1:
+            print(f"WARNING: {fs} mean OOF p = {m.p_mean[0]:.3f}, far from the balanced prior 0.5 assumed by the "
+                  "step-05 prior shift: consider --teacher-prior none or note it")
         per_set[fs] = dict(oof=True, role=ROLE[fs], visits=SETS[fs], tabular=cols, n_tabular=len(cols),
+                           p_oof_mean=float(m.p_mean[0]),
                            train_oof_auroc=float(m.auroc[0]), val_auroc=float(m.auroc[1]))
         print(f"{fs}: train OOF AUROC {m.auroc[0]:.3f}, val AUROC {m.auroc[1]:.3f} "
               f"[{m.auroc_ci_low[1]:.3f}, {m.auroc_ci_high[1]:.3f}] (val: reported only, nothing chosen on it)")

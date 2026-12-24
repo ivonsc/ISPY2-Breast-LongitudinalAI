@@ -328,7 +328,7 @@ def main(argv=None):
     random.seed(args.seed)
     np.random.seed(args.seed)
     sets = list(FEATURE_SETS) if args.feature_set == "all" else [args.feature_set]
-    if args.kinetic:
+    if args.kinetic and KIN_SET not in sets:
         sets.append(KIN_SET)
     elif args.feature_set == KIN_SET:
         raise SystemExit(f"--feature-set {KIN_SET} needs --kinetic")
