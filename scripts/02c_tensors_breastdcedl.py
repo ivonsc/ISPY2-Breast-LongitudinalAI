@@ -38,6 +38,8 @@ def main(argv=None):
     ap.add_argument("--crop", required=True, help="folder with the unpacked crop (searched recursively)")
     ap.add_argument("--out", required=True, help="tensor folder (as --out of 02 / 00c)")
     ap.add_argument("--meta", required=True, help="BreastDCEDL metadata CSV")
+    ap.add_argument("--dataset", choices=["spy2", "spy1"], default="spy2",
+                    help="metadata dataset; spy1 = I-SPY1 external cohort (step 07): use its own --out folder")
     ap.add_argument("--pids", nargs="+", help="only these patients (testing)")
     ap.add_argument("--limit", type=int, help="only the first N patients (testing)")
     ap.add_argument("--workers", type=int, default=2)
@@ -49,18 +51,18 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     meta = pd.read_csv(args.meta)
-    meta = meta[meta.dataset == "spy2"]
+    meta = meta[meta.dataset == args.dataset]
     if meta.pid.duplicated().any():
         raise SystemExit(f"duplicated pids in {args.meta}")
     if args.pids:
         unknown = set(args.pids) - set(meta.pid)
         if unknown:
-            raise SystemExit(f"not I-SPY2 patients of the metadata: {sorted(unknown)}")
+            raise SystemExit(f"not {args.dataset} patients of the metadata: {sorted(unknown)}")
         meta = meta[meta.pid.isin(args.pids)]
     meta = meta.sort_values("pid").head(args.limit) if args.limit else meta.sort_values("pid")
     crop = index_crop(args.crop)
     if not set(meta.pid) & set(crop):
-        raise SystemExit(f"no <pid>_spy2_vis1_*.nii.gz of these patients under {args.crop}")
+        raise SystemExit(f"no <pid>_spy[12]_vis1_*.nii.gz of these patients under {args.crop}")
 
     os.makedirs(os.path.join(args.out, "qc"), exist_ok=True)
     _lock, warn = lock(args.out, "--out")           # 00c also writes tensors_index.csv
@@ -91,7 +93,7 @@ def main(argv=None):
         print(f"  {min(i + 100, len(jobs))}/{len(jobs)}", flush=True)
 
     res = meta[["pid", "test"]].merge(index[index.visit == "T0"], on="pid", how="left")
-    res["split"] = res.test.map({0: "train", 2: "val", 1: "test"})
+    res["split"] = res.test.map({0: "train", 2: "val", 1: "test"}) if args.dataset == "spy2" else "external"
     res["ok"] = (res.status == "ok") & (res.source == "breastdcedl")
     summary = res.groupby("split").ok.agg(tensors_ok="sum", patients="size").reset_index()
     summary.to_csv(os.path.join(run_dir, "summary.csv"), index=False)

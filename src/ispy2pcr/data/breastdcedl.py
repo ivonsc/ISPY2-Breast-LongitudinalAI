@@ -10,7 +10,8 @@ import re
 import nibabel as nib
 import numpy as np
 
-CROP_RE = re.compile(r"^(?P<pid>.+)_spy2_vis1_(?:dce_aqc_(?P<phase>\d+)|(?P<mask>mask))\.nii\.gz$")
+CROP_RE = re.compile(r"^(?P<pid>.+)_spy[12]_vis1_(?:dce_aqc_(?P<phase>\d+)|(?P<mask>mask))\.nii\.gz$")
+# _spy1_ / _spy2_: the I-SPY1 crop (BreastDCEDL_spy1); the CBMS copy also names its I-SPY1 files ISPY1_<id>_spy2_...
 
 
 def index_crop(root):

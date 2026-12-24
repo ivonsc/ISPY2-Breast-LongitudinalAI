@@ -67,6 +67,7 @@ def main(argv=None):
     ap.add_argument("--tensors", required=True, help="tensor folder of 02c (tensors_index.csv, <pid>_T0.npy)")
     ap.add_argument("--meta", required=True, help="BreastDCEDL metadata CSV")
     ap.add_argument("--out", required=True, help="mask folder (separate from --tensors)")
+    ap.add_argument("--dataset", choices=["spy2", "spy1"], default="spy2", help="spy1 = I-SPY1 (step 07)")
     ap.add_argument("--pids", nargs="+", help="only these patients (testing)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--roi-sizes", type=int, nargs="+", default=[96, 128], help="bbox sizes to count in the summary")
@@ -77,7 +78,7 @@ def main(argv=None):
     if os.path.realpath(args.out) == os.path.realpath(args.tensors):
         raise SystemExit("--out must not be the tensor folder")
     meta = pd.read_csv(args.meta)
-    meta = meta[meta.dataset == "spy2"].set_index("pid")
+    meta = meta[meta.dataset == args.dataset].set_index("pid")
     index = pd.read_csv(os.path.join(args.tensors, "tensors_index.csv"))
     t0 = index[(index.visit == "T0") & (index.status == "ok") & (index.source == "breastdcedl")]
     pids = sorted(set(t0.pid) & set(meta.index))
