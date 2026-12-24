@@ -67,8 +67,8 @@ def test_checks_and_variants(data):
 
 
 def test_gate_stops_before_variants(data):
-    rc = run(data, "g", "--checks", "--overfit-epochs", "2", "--overfit-gate", "1.01", "--overfit-models", "cbmscnn",
-             "--variants", "roi8_cbmscnn", "--epochs", "2")
+    rc = run(data, "g", "--checks", "--overfit-epochs", "2", "--overfit-gate", "1.01",
+             "--variants", "roi8_cbmscnn", "--epochs", "2")                  # neither architecture passes
     out = data / "res" / "05c_diagnose_recipe" / "g"
     assert rc == 2 and (out / "overfit_summary.csv").exists() and not (out / "summary.csv").exists()
 
@@ -88,3 +88,20 @@ def test_inputs_and_variant_names(data):
     assert set(np.unique(t[:, 9])) <= {0.0, 1.0} and t[0, 9].sum() == 4
     with pytest.raises(SystemExit, match="--masks"):
         step05c.main(["--cohort", "x", "--tensors", "y", "--variants", "roi96_cbmscnn"])
+
+
+def test_gate_needs_only_one_architecture():
+    s = pd.DataFrame(dict(model=["cbmscnn", "resnet18"], passed=[False, True]))
+    assert step05c.gate_decision(s) == (True, ["cbmscnn"])
+    assert step05c.gate_decision(s.assign(passed=[False, False])) == (False, ["cbmscnn", "resnet18"])
+    assert step05c.gate_decision(s.assign(passed=[True, True])) == (True, [])
+
+
+def test_skip_overfit_gate_runs_the_variants(data, capsys):
+    rc = run(data, "s", "--checks", "--overfit-epochs", "2", "--overfit-gate", "1.01", "--skip-overfit-gate",
+             "--variants", "roi8_cbmscnn", "--seeds", "0", "--epochs", "2", "--min-epochs", "0")
+    out = data / "res" / "05c_diagnose_recipe" / "s"
+    assert rc == 0 and (out / "summary.csv").exists()
+    o = pd.read_csv(out / "overfit_summary.csv")
+    assert set(o.model) == {"cbmscnn", "resnet18"} and not o.passed.any()
+    assert "not passed by cbmscnn, resnet18 (--skip-overfit-gate)" in capsys.readouterr().out

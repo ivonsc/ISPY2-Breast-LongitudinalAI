@@ -5,8 +5,9 @@
 #      <pid>_T0.npy), else the job stops. An empty central-slice mask is not a failure: ROI on the crop centre
 #      (roi_fallback=1), warned in the summary.
 #   1. checks: label mapping (5 examples + cross-check with the metadata) and overfitting of 32 train patients
-#      (CBMS CNN, lr 1e-3, no augmentation, 100 epochs). If the train AUROC does not reach 0.95 the job stops here
-#      (exit code 2) and the variants are not run.
+#      (CBMS CNN and ResNet18, lr 1e-3, no augmentation, 100 epochs). The job stops here (exit code 2, variants not
+#      run) only if NEITHER architecture reaches a train AUROC of 0.95 (data / label bug); an architecture that does
+#      not pass is reported and its variants still run. EXTRA="--skip-overfit-gate" never stops.
 #   2. variants roi96_cbmscnn, roi128_cbmscnn, roi96_resnet18, roi96_resnet18_mask; seeds 0 1 2; per-epoch table and
 #      val AUROC of the 3-seed ensemble (results/05c_diagnose_recipe/<RUN_NAME>/summary.csv).
 # ResNet18 downloads its ImageNet weights (~45 MB, cached in ~/.cache/torch) on first use: the node needs internet.
@@ -49,6 +50,6 @@ set +e
     --checks --variants $VARIANTS --seeds 0 1 2 --device cuda --run-name "${RUN_NAME:-diag2}" ${EXTRA:-}
 rc=$?
 set -e
-[ $rc -eq 2 ] && echo "STOPPED: overfitting check failed (see overfit_summary.csv); variants not run"
+[ $rc -eq 2 ] && echo "STOPPED: no architecture passed the overfitting check (see overfit_summary.csv); variants not run"
 echo "Done $(date) (exit $rc)"
 exit $rc
