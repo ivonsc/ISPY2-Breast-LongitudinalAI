@@ -1,0 +1,150 @@
+"""Tests for scripts/05_train_student.py on tiny synthetic tensors (CPU, a few epochs)."""
+import functools
+import importlib.util
+import json
+import os
+
+import numpy as np
+import pandas as pd
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torchvision")
+
+_spec = importlib.util.spec_from_file_location(
+    "step05", os.path.join(os.path.dirname(__file__), "..", "scripts", "05_train_student.py"))
+step05 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(step05)
+step05.bootstrap_ci = functools.partial(step05.bootstrap_ci, n_boot=50)       # fast tests
+
+
+def make_fake_student_data(root, n=(40, 20, 20), seed=0, hw=16):
+    rng = np.random.default_rng(seed)
+    N = sum(n)
+    pid = [f"ISPY2-{i:06d}" for i in range(N)]
+    split = np.repeat(["train", "val", "test"], n)
+    y = np.tile([0, 1], N // 2 + 1)[:N]
+    coh = pd.DataFrame(dict(pid=pid, cohort="ISPY2", split=split, pCR=y))
+    pd.concat([coh, pd.DataFrame([dict(pid="ISPY1-1", cohort="ISPY1", split="external", pCR=1)])]).to_csv(
+        root / "cohort.csv", index=False)
+    tens = root / "tens"
+    tens.mkdir()
+    for p, yi in zip(pid, y):
+        x = rng.random((9, hw, hw)).astype(np.float32) * 100
+        x[:, 4:12, 4:12] += 200 * yi                                # bright blob -> pCR
+        np.save(tens / f"{p}_T0.npy", x)
+    pd.DataFrame(dict(pid=pid, visit="T0", source="breastdcedl", status="ok")).to_csv(
+        tens / "tensors_index.csv", index=False)
+    t = root / "teacher"
+    (t / "full").mkdir(parents=True)
+    tr = coh[coh.split == "train"]
+    pd.DataFrame(dict(pid=tr.pid, fold=np.arange(len(tr)) % 5,
+                      p_teacher=np.clip(0.3 + 0.4 * tr.pCR + rng.normal(0, .1, len(tr)), 0, 1))).to_csv(
+        t / "full" / "targets_train.csv", index=False)
+    (t / "config.json").write_text(json.dumps(dict(allow_incomplete=False, stream_problems=[],
+                                                    feature_sets=dict(full=dict(selected_C=1.0, oof_fold_C=[1.0] * 5)))))
+
+
+def run(root, name, *extra):
+    step05.main(["--cohort", str(root / "cohort.csv"), "--tensors", str(root / "tens"),
+                 "--teacher", str(root / "teacher"), "--results", str(root / "res"), "--run-name", name,
+                 "--lambdas", "0", "0.5", "1", "--seeds", "0", "1", "--max-epochs", "3", "--patience", "2",
+                 "--device", "cpu", *extra])
+    return root / "res" / "05_train_student" / name
+
+
+@pytest.fixture
+def data(tmp_path):
+    make_fake_student_data(tmp_path)
+    return tmp_path
+
+
+def test_outputs_and_no_test_labels(data):
+    out = run(data, "a")
+    runs = pd.read_csv(out / "runs.csv")
+    assert len(runs) == 6 and runs.best_epoch.between(0, 2).all()
+    p = pd.read_csv(out / "predictions.csv")
+    assert "pCR" not in p and p.p_student.between(0, 1).all()
+    assert p.split.value_counts().to_dict() == {"val": 20 * 6, "test": 20 * 6}
+    e = pd.read_csv(out / "predictions_ensemble.csv")
+    assert len(e) == 40 * 3
+    g = p.groupby(["pid", "lam"]).p_student.mean().rename("m").reset_index().merge(e, on=["pid", "lam"])
+    assert np.allclose(g.m, g.p_student)
+    s = pd.read_csv(out / "lambda_summary.csv")
+    assert list(s.lam) == [0, 0.5, 1] and s.selected.sum() == 1
+    m = pd.read_csv(out / "metrics_selected.csv")
+    assert list(m.split) == ["val"] and m.lam[0] == float(s.lam[s.selected].iloc[0])
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["selected_lambda"] == m.lam[0] and len(os.listdir(out / "weights")) == 6
+    h = pd.read_csv(out / "history.csv")
+    assert (h[h.lam == 0].train_kd == 0).all() and (h[h.lam == 1].train_bce == 0).all()
+
+
+def test_reproducible_and_existing_run_refused(data):
+    a = pd.read_csv(run(data, "a") / "predictions.csv")
+    b = pd.read_csv(run(data, "b") / "predictions.csv")
+    assert np.allclose(a.p_student, b.p_student, atol=1e-6)
+    with pytest.raises(SystemExit):
+        run(data, "a")
+
+
+def test_test_labels_never_read(data):
+    coh = pd.read_csv(data / "cohort.csv")
+    coh.loc[coh.split == "test", "pCR"] = 1 - coh.loc[coh.split == "test", "pCR"]
+    coh.to_csv(data / "cohort.csv", index=False)
+    a = pd.read_csv(run(data, "flipped") / "predictions.csv")
+    coh.loc[coh.split == "test", "pCR"] = np.nan
+    coh.to_csv(data / "cohort.csv", index=False)
+    b = pd.read_csv(run(data, "nan") / "predictions.csv")
+    assert np.allclose(a.p_student, b.p_student, atol=1e-6)
+
+
+def test_teacher_guards(data):
+    cfg = json.loads((data / "teacher" / "config.json").read_text())
+    (data / "teacher" / "config.json").write_text(json.dumps(dict(cfg, allow_incomplete=True)))
+    with pytest.raises(SystemExit, match="allow-incomplete"):
+        run(data, "x")
+    (data / "teacher" / "config.json").write_text(json.dumps(dict(cfg, feature_sets=dict(full=dict(selected_C=1.0)))))
+    with pytest.raises(SystemExit, match="nested-CV"):                # old step-04 run (C on val AUROC)
+        run(data, "old")
+    (data / "teacher" / "config.json").write_text(json.dumps(cfg))
+    t = pd.read_csv(data / "teacher" / "full" / "targets_train.csv")
+    t.iloc[1:].to_csv(data / "teacher" / "full" / "targets_train.csv", index=False)
+    with pytest.raises(SystemExit, match="missing"):
+        run(data, "y")
+
+
+def test_missing_tensor_refused(data):
+    os.remove(data / "tens" / "ISPY2-000050_T0.npy")
+    with pytest.raises(SystemExit, match="without an ok T0"):
+        run(data, "z")
+
+
+def test_distill_loss():
+    logit = torch.tensor([0.0, 2.0])
+    y = torch.tensor([0.0, 1.0])
+    pt = torch.tensor([0.5, 0.9])
+    l0, bce, kd = step05.distill_loss(logit, y, pt, 0.0)
+    assert kd == 0 and torch.isclose(l0, bce)
+    l1, bce1, kd1 = step05.distill_loss(logit, y, pt, 1.0)
+    assert bce1 == 0 and torch.isclose(l1, kd1)
+    lh, b, k = step05.distill_loss(logit, y, pt, 0.5)
+    assert torch.isclose(lh, 0.5 * b + 0.5 * k)
+    # KD is minimised (gradient 0) when the student equals the teacher
+    z = torch.logit(pt).clone().requires_grad_(True)
+    step05.distill_loss(z, y, pt, 1.0)[0].backward()
+    assert torch.allclose(z.grad, torch.zeros(2), atol=1e-6)
+    zt = torch.logit(pt).clone().requires_grad_(True)
+    step05.distill_loss(zt, y, pt, 1.0, temperature=2.0)[0].backward()
+    assert torch.allclose(zt.grad, torch.zeros(2), atol=1e-6)
+
+
+def test_teacher_prior_shift(data):
+    p = np.array([0.5, 0.2, 0.9])
+    q = step05.prior_shift(p, n_pos=1, n_neg=3)
+    assert q[0] == pytest.approx(0.25)                              # 50 % -> the prior 1 / 4
+    assert np.all(np.diff(np.argsort(q)) == np.diff(np.argsort(p)))  # ranking kept
+    cfg = json.loads((run(data, "s") / "config.json").read_text())
+    assert cfg["teacher_prior"] == "shift" and cfg["prior_shift_logit"] == pytest.approx(0.0)  # 20/20 fake train
+    cfg = json.loads((run(data, "n", "--teacher-prior", "none") / "config.json").read_text())
+    assert cfg["p_teacher_mean_used"] == pytest.approx(cfg["p_teacher_mean_raw"])
