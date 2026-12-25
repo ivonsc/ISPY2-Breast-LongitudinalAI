@@ -31,6 +31,10 @@ def test_kinetics_values():
     assert np.isnan(step04b.kinetics(x, np.zeros_like(m))["PE"])
     x[5] = 100                                                      # no late enhancement -> SER undefined
     assert np.isnan(step04b.kinetics(x, m)["SER"])
+    x[5] = 100.2                                                    # denominator just above the guard: clipped
+    assert step04b.kinetics(x, m)["SER"] == step04b.SER_MAX
+    x[5] = 50                                                       # late below pre: negative ratio -> 0
+    assert step04b.kinetics(x, m)["SER"] == step04b.SER_MIN
 
 
 def _visit_data(root):
@@ -85,9 +89,16 @@ def test_kinetic_cli_and_full_kin(tmp_path):
     out = run(tmp_path, "k", "--kinetic", str(tmp_path / "res" / "04b_kinetic_features" / "default" /
                                              "kinetic_features.csv"))
     c = pd.read_csv(out / "comparison.csv")
-    assert "full_kin" in set(c.feature_set) and (c[c.feature_set == "full_kin"].role == "ablation").all()
+    assert "full_kin" in set(c.feature_set) and (c[c.feature_set == "full_kin"].role == "candidate").all()
     coef = pd.read_csv(out / "full_kin" / "coefficients.csv")
-    assert {"SER_T0", "dPE_T1", "clamped_T1"} <= set(coef.feature)
+    assert {"SER_T0", "dPE_T1", "dLE_T3", "dSER_T2", "clamped_T1", "seg_excluded_T1", "kin_nan_T0",
+            "voi_fallback_T2", "ser_nan_T1"} <= set(coef.feature)
+    assert pd.read_csv(out / "vs_full.csv").comparable.all()                    # only full_kin_cnn train_oof is not
+    v = pd.read_csv(out / "vs_full.csv")
+    assert set(v.feature_set) == {"clinical", "clinical_emb", "clinical_ftv", "full_kin"}
+    assert set(v.split) == {"train_oof", "val"} and v.delong_p.between(0, 1).all()
+    np.testing.assert_allclose(v["diff"], v.auroc - v.auroc_full)
+    assert (c.p_mean.between(0, 1)).all()
 
 
 def test_seg_excluded_visit_is_absent_for_kinetics(tmp_path):

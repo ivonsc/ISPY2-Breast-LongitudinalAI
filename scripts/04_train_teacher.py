@@ -6,6 +6,18 @@
 #   clinical_emb  clinical + T0 CBMS CNN embedding (step 03) -> standardised -> PCA (--pca-components)
 #   clinical_ftv  clinical + FTV features
 #   full          clinical + embedding + FTV features   (the teacher of step 05)
+#   full_kin      full + kinetic features of 04b (--kinetic; teacher-v2 branch): PE, LE (late enhancement), SER per
+#                 visit T0-T3 and their changes vs T0 (dPE / dLE / dSER_Tk), + flags kin_nan_T0..T3, voi_fallback_Tk,
+#                 clamped_Tk, seg_excluded_Tk, ser_nan_T0..T3 (0/1, passthrough); kinetic NaN -> train median (inside
+#                 the pipeline); SER clipped to [0, 3] in 04b
+#   full_kin_cnn  full_kin + the longitudinal CNN of 04c as one feature (--cnn-teacher, feature set longitudinal):
+#                 cnn_logit = logit(p) (p clipped to [1e-6, 1 - 1e-6]; logit fixed a priori 2026-12-25: the scale of a
+#                 stacked probability). Train: the 04c out-of-fold p. Val / test: mean of the 04c fold models
+#                 (p_teacher_folds), i.e. models of the same kind as those behind the OOF values (fitted on 4/5 of
+#                 train), not the 04c final model. The 04c outer folds must be the ones of this run (same --folds,
+#                 --seed and train patients; checked, else refused).
+#   full_kin and full_kin_cnn are candidate teachers (role "candidate", 2026-12-25); "full" stays the teacher unless
+#   decided otherwise. vs_full.csv compares every set with full on the same patients (train_oof and val).
 # FTV features (no T1–T3 embeddings, 2026-12-19: FTV does not depend on the image geometry):
 #   FTV_T0..T3                     ml
 #   FTV_Tk_logratio  (k = 1..3)    log(FTV_Tk + eps) - log(FTV_T0 + eps)     (eps = --ftv-eps, fixed a priori)
@@ -30,6 +42,12 @@
 # - The pCR of the test patients is discarded on reading; no test metric is computed (step 06 does it).
 # - "full" is the teacher of step 05 (fixed before results); clinical_ftv is reported as an ablation, clinical and
 #   clinical_emb as baselines (column role).
+# Caveat full_kin_cnn (stacking): the cnn_logit of a training row was produced by a 04c fold model that saw the labels
+# of the other folds, including the held-out patients of the step-04 outer fold (second-order leak of plain stacking;
+# avoiding it would need a 04c refit inside every outer fold). The held-out patient's own cnn_logit is out-of-fold.
+# The same holds inside the inner CV that chooses C, which can push C towards trusting cnn_logit too much. So its
+# train_oof AUROC is optimistic and NOT comparable with the other sets (vs_full.csv column comparable = False); val is
+# an unbiased measurement (of a model that may over-weight cnn_logit).
 # Caveats: val AUROC and Brier are unbiased (val chooses nothing), but the val threshold metrics use a Youden
 # threshold chosen on val itself (optimistic). The T0 embedding comes from the CBMS
 # CNN, which was trained with the train labels, so OOF removes the leak of the teacher, not that of the CNN.
@@ -42,7 +60,10 @@
 # On rdlab: slurm/04_train_teacher.sbatch.
 # Outputs (results/04_train_teacher/<run_name>/):
 #     comparison.csv          one row per feature set x split (train_oof, val): role, AUROC [95 % CI], Brier, SD,
-#                             C, c_at_edge ("", "lower" or "upper"), oof_folds_at_edge (outer folds whose C is at an edge)
+#                             mean p, C, c_at_edge ("", "lower" or "upper"), oof_folds_at_edge (outer folds whose C is
+#                             at an edge)
+#     vs_full.csv             every set vs full, train_oof and val: AUROC difference, paired bootstrap 95 % CI, DeLong p
+#                             (unadjusted; descriptive); comparable = False for full_kin_cnn train_oof (stacking leak)
 #     An existing run folder is never reused (refused): every run writes a fresh <run_name>.
 #     ftv_univariate.csv      train AUROC of every FTV feature (patients where it is present)
 #     features.csv            FTV features per patient; ftv_t0_corrections.csv; config.json
@@ -82,18 +103,23 @@ from sklearn.preprocessing import StandardScaler
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from ispy2pcr.data.spacing import SPACING_FIX, ftv_t0_ml  # noqa: E402
-from ispy2pcr.eval.metrics import bootstrap_ci, threshold_metrics, youden_threshold  # noqa: E402
+from ispy2pcr.eval.metrics import (bootstrap_ci, bootstrap_diff_ci, delong_test, threshold_metrics,  # noqa: E402
+                                   youden_threshold)
 
 CLIN = ["age", "menopause", "tum_vol", "HR", "HER2", "TripleNeg"]
 LATER = ["T1", "T2", "T3"]
 FTV = (["FTV_T0"] + [f"FTV_{v}" for v in LATER] + [f"FTV_{v}_logratio" for v in LATER]
        + [f"FTV_{v}_reduction" for v in LATER])
 MISSING = [f"missing_{v}" for v in LATER]
-KIN_SET = "full_kin"    # teacher-v2 ablation (--kinetic, step 04b): full + kinetic features T0-T3 and flags
+KIN_SET = "full_kin"    # teacher-v2 candidate (--kinetic, step 04b): full + kinetic features T0-T3 and flags
+CNN_SET = "full_kin_cnn"    # full_kin + logit of the 04c longitudinal CNN (--cnn-teacher)
+CNN_COL = "cnn_logit"
+KIN_FLAGS = ("voi_fallback_", "clamped_", "kin_nan_", "seg_excluded_", "ser_nan_")
+P_CLIP = 1e-6
 FEATURE_SETS = {"clinical": (False, False), "clinical_emb": (True, False),     # name -> (embedding, FTV)
                 "clinical_ftv": (False, True), "full": (True, True)}
 ROLE = {"clinical": "baseline", "clinical_emb": "baseline", "clinical_ftv": "ablation",
-        "full": "teacher", "full_kin": "ablation"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
+        "full": "teacher", KIN_SET: "candidate", CNN_SET: "candidate"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
 FTV_EPS = 0.01      # ml (~14 voxels of 0.6 x 0.6 x 2 mm), fixed a priori (2026-12-24) before seeing its effect
 MIN_SD = 0.05       # warning only
 C_GRID = [float(c) for c in np.logspace(-4, 4, 17)]
@@ -176,7 +202,8 @@ def load_data(args):
 
 
 def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full", kin_cols=None):
-    use_kin = feature_set == KIN_SET
+    use_cnn = feature_set == CNN_SET
+    use_kin = feature_set in (KIN_SET, CNN_SET)
     use_emb, use_ftv = (True, True) if use_kin else FEATURE_SETS[feature_set]
 
     def imp(strategy):      # keep_empty_features: a fold where nobody has a visit keeps its column
@@ -189,6 +216,8 @@ def make_model(emb_cols, n_pca, C=1.0, seed=0, feature_set="full", kin_cols=None
         num, flags = kin_cols
         parts.append(("kin", imp("median"), num))
         parts.append(("kinflags", "passthrough", flags))
+    if use_cnn:
+        parts.append(("cnn", "passthrough", [CNN_COL]))     # never NaN (checked on loading)
     if use_emb:
         parts.append(("emb", make_pipeline(StandardScaler(), PCA(n_pca, svd_solver="full")), emb_cols))
     pre = ColumnTransformer(parts, verbose_feature_names_out=False)
@@ -240,6 +269,67 @@ def metrics_row(name, y, p, seed):
                 auroc_ci_high=hi, brier=brier_score_loss(y, p), p_sd=float(np.std(p)))
 
 
+def compare_with_full(preds, seed):
+    """Every feature set vs full on the same patients: AUROC difference, paired bootstrap CI, DeLong p."""
+    if "full" not in preds:
+        return pd.DataFrame()
+    rows = []
+    for name, pr in preds.items():
+        if name == "full":
+            continue
+        for split, s in (("train_oof", "train"), ("val", "val")):
+            a = pr[pr.split == s].set_index("pid")
+            b = preds["full"][preds["full"].split == s].set_index("pid").loc[a.index]
+            y = a.pCR.astype(int).to_numpy()
+            auc1, auc2, p = delong_test(y, a.p_teacher.to_numpy(), b.p_teacher.to_numpy())
+            lo, hi = bootstrap_diff_ci(y, a.p_teacher.to_numpy(), b.p_teacher.to_numpy(), seed=seed)
+            rows.append(dict(feature_set=name, split=split, n=len(y), auroc=auc1, auroc_full=auc2,
+                             diff=auc1 - auc2, diff_ci_low=lo, diff_ci_high=hi, delong_p=p,
+                             comparable=not (name == CNN_SET and split == "train_oof")))   # stacking leak
+    return pd.DataFrame(rows)
+
+
+def load_cnn_teacher(path, fs, df, args):
+    """cnn_logit per patient from a 04c run: train = OOF p, val / test = mean of the fold models. Refuses runs that
+    are incomplete, of another cohort / tensor index, without fold-model val / test predictions, or whose outer folds
+    differ from the ones of this run."""
+    cfg_path, pred_path = os.path.join(path, "config.json"), os.path.join(path, fs, "predictions.csv")
+    for f in (cfg_path, pred_path):
+        if not os.path.exists(f):
+            raise SystemExit(f"{f} not found: is {path} a step-04c run folder (results/04c_teacher_cnn/<run>)?")
+    with open(cfg_path) as f:
+        cfg = json.load(f)
+    fcfg = cfg.get("feature_sets", {}).get(fs, {})
+    if cfg.get("allow_incomplete") or cfg.get("stream_problems") or not fcfg.get("oof"):
+        raise SystemExit(f"{path}: not a complete out-of-fold 04c run for feature set {fs}")
+    pr = pd.read_csv(pred_path)
+    if "p_teacher_folds" not in pr or not fcfg.get("fold_val_test"):
+        raise SystemExit(f"{path}: no fold-model val / test predictions (p_teacher_folds): rerun 04c with this "
+                         "version (e.g. --feature-sets longitudinal)")
+    for k, here in (("cohort", args.cohort), ("index", os.path.join(args.tensors, "tensors_index.csv"))):
+        if cfg.get("md5", {}).get(k) != md5(here):
+            raise SystemExit(f"{path} read another {k} file (md5 differs from {here})")
+    theirs_kin = cfg.get("md5", {}).get("kinetic")
+    if theirs_kin != md5(args.kinetic):
+        how = "without --kinetic" if not theirs_kin else "with another kinetic_features.csv"
+        raise SystemExit(f"{path} was built {how} (not --kinetic {args.kinetic}): rerun 04c with the same 04b file")
+    if pr.pid.duplicated().any() or set(pr.pid) != set(df.pid) or pr.p_teacher_folds.isna().any():
+        raise SystemExit(f"{pred_path}: patients differ from this run's data or p_teacher_folds has NaN")
+    if (pr.set_index("pid").split.reindex(df.pid).to_numpy() != df.split.to_numpy()).any():
+        raise SystemExit(f"{pred_path}: splits differ from the cohort")
+    train = df[df.split == "train"].reset_index(drop=True)
+    y = train.pCR.astype(int).to_numpy()
+    fold = np.full(len(train), -1)
+    for k, (_, b) in enumerate(StratifiedKFold(args.folds, shuffle=True, random_state=args.seed).split(train, y)):
+        fold[b] = k
+    theirs = pr.set_index("pid").fold.reindex(train.pid).to_numpy()
+    if not np.array_equal(theirs.astype(float), fold.astype(float)):
+        raise SystemExit(f"{pred_path}: the 04c outer folds differ from this run's (same --folds / --seed and train "
+                         "patients needed, so that each held-out cnn_logit is out-of-fold for the same fold)")
+    p = pr.set_index("pid").p_teacher_folds.reindex(df.pid).clip(P_CLIP, 1 - P_CLIP).to_numpy()
+    return np.log(p / (1 - p)), md5(pred_path), md5(cfg_path)
+
+
 def ftv_univariate(train):
     """Train AUROC of each FTV feature on the patients where it is present (> 0.5: higher value -> pCR)."""
     rows = []
@@ -257,7 +347,7 @@ def md5(path):
 
 
 def fit_feature_set(name, train, val, test, emb_cols, args, out):
-    """Same protocol for every feature set; writes <out>/<name>/ and returns (comparison rows, config)."""
+    """Same protocol for every feature set; writes <out>/<name>/ and returns (comparison rows, config, predictions)."""
     d = os.path.join(out, name)
     os.makedirs(d, exist_ok=True)
     model = make_model(emb_cols, args.pca_components, seed=args.seed, feature_set=name,
@@ -276,6 +366,7 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     rows = [metrics_row("train_oof", y_tr, p_oof, args.seed), metrics_row("val", y_val, p_val, args.seed)]
     rows[1].update(threshold_metrics(y_val, p_val, youden_threshold(y_val, p_val)))
     metrics = pd.DataFrame(rows)
+    metrics["p_mean"] = [float(np.mean(p_oof)), float(np.mean(p_val))]
 
     pred[["pid", "split", "fold", "p_teacher", "complete_visits"]].to_csv(
         os.path.join(d, "predictions.csv"), index=False)
@@ -289,15 +380,16 @@ def fit_feature_set(name, train, val, test, emb_cols, args, out):
     joblib.dump(model, os.path.join(d, "teacher.joblib"))
     cfg = dict(selected_C=C, c_at_edge=edge, n_features=len(model[-1].coef_[0]), role=ROLE[name],
                oof_fold_C=oof_c.C.tolist(), oof_fold_c_at_edge=oof_c.c_at_edge.tolist())
-    if name == KIN_SET or FEATURE_SETS[name][0]:
+    if name in (KIN_SET, CNN_SET) or FEATURE_SETS[name][0]:
         cfg["pca_explained_variance"] = float(
             model[0].named_transformers_["emb"][-1].explained_variance_ratio_.sum())
-    comp = metrics[["split", "n", "n_pcr", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "p_sd"]].copy()
+    cfg["p_oof_mean"] = float(metrics.p_mean[0])
+    comp = metrics[["split", "n", "n_pcr", "auroc", "auroc_ci_low", "auroc_ci_high", "brier", "p_sd", "p_mean"]].copy()
     comp.insert(0, "feature_set", name)
     comp.insert(1, "role", ROLE[name])
     comp["C"], comp["c_at_edge"], comp["n_features"] = C, edge, cfg["n_features"]
     comp["oof_folds_at_edge"] = int((oof_c.c_at_edge != "").sum())
-    return comp, cfg
+    return comp, cfg, pred[["pid", "split", "pCR", "p_teacher"]]
 
 
 # %%
@@ -306,9 +398,13 @@ def main(argv=None):
     ap.add_argument("--cohort", required=True, help="cohort.csv of step 01")
     ap.add_argument("--embeddings", default=EMBEDDINGS, help="embeddings_T0.csv of step 03 (default %(default)s)")
     ap.add_argument("--tensors", required=True, help="folder with tensors_index.csv and idc_manifest.csv (00c)")
-    ap.add_argument("--kinetic", help="kinetic_features.csv of step 04b: adds the ablation feature set full_kin")
-    ap.add_argument("--feature-set", choices=[*FEATURE_SETS, KIN_SET, "all"], default="all",
-                    help="one feature set, or all four with the same protocol (default)")
+    ap.add_argument("--kinetic", help="kinetic_features.csv of step 04b: adds the feature set full_kin")
+    ap.add_argument("--cnn-teacher", help="step-04c run folder (results/04c_teacher_cnn/<run>, saved with "
+                    "p_teacher_folds): adds full_kin_cnn (needs --kinetic)")
+    ap.add_argument("--cnn-feature-set", default="longitudinal", help="04c feature set (default %(default)s)")
+    ap.add_argument("--feature-set", choices=[*FEATURE_SETS, KIN_SET, CNN_SET, "all"], default="all",
+                    help="one feature set, or all with the same protocol (default: the four base sets, + full_kin "
+                         "with --kinetic, + full_kin_cnn with --cnn-teacher)")
     ap.add_argument("--pca-components", type=int, default=10,
                     help="fixed a priori (no label used; 77%% of the embedding variance on rdlab)")
     ap.add_argument("--c-grid", type=float, nargs="+", default=C_GRID, help="default 1e-4 .. 1e4 (17 values)")
@@ -327,22 +423,29 @@ def main(argv=None):
     args = ap.parse_args(argv)
     random.seed(args.seed)
     np.random.seed(args.seed)
-    sets = list(FEATURE_SETS) if args.feature_set == "all" else [args.feature_set]
-    if args.kinetic and KIN_SET not in sets:
-        sets.append(KIN_SET)
-    elif args.feature_set == KIN_SET:
-        raise SystemExit(f"--feature-set {KIN_SET} needs --kinetic")
+    if args.feature_set in (KIN_SET, CNN_SET) and not args.kinetic:
+        raise SystemExit(f"--feature-set {args.feature_set} needs --kinetic")
+    if (args.feature_set == CNN_SET or args.cnn_teacher) and not (args.cnn_teacher and args.kinetic):
+        raise SystemExit(f"{CNN_SET} needs --cnn-teacher and --kinetic")
+    if args.feature_set == "all":
+        sets = list(FEATURE_SETS) + ([KIN_SET] if args.kinetic else []) + ([CNN_SET] if args.cnn_teacher else [])
+    else:
+        sets = [args.feature_set]
 
     df, emb_cols, (problems, n_manifest) = load_data(args)
     if args.kinetic:
         kin = pd.read_csv(args.kinetic)
-        flags = [c for c in kin if c.startswith(("voi_fallback_", "clamped_", "kin_nan_"))]
+        flags = [c for c in kin if c.startswith(KIN_FLAGS)]
         num = [c for c in kin if c != "pid" and c not in flags and not c.startswith("missing_")]
         mism = df.merge(kin[["pid"] + [f"missing_{v}" for v in LATER]], on="pid", suffixes=("", "_kin"))
         if len(mism) != len(df) or any((mism[f"missing_{v}"] != mism[f"missing_{v}_kin"]).any() for v in LATER):
             raise SystemExit(f"{args.kinetic}: patients or absent visits differ from this run's data")
         df = df.merge(kin[["pid"] + num + flags], on="pid", validate="1:1")
         args.kin_cols = (num, flags)
+    cnn_md5 = {}
+    if args.cnn_teacher:
+        df[CNN_COL], cnn_md5["cnn_predictions"], cnn_md5["cnn_config"] = load_cnn_teacher(
+            args.cnn_teacher, args.cnn_feature_set, df, args)
     train, val, test = (df[df.split == s].reset_index(drop=True) for s in ("train", "val", "test"))
     print(f"patients: train {len(train)}, val {len(val)}, test {len(test)} (no test metric is computed)")
     print("absent visits: " + ", ".join(f"{v} {int(df[f'missing_{v}'].sum())}" for v in LATER))
@@ -357,12 +460,15 @@ def main(argv=None):
     print("train AUROC of each FTV feature (patients where present; > 0.5: higher -> pCR):")
     print(uni.round(3).to_string(index=False))
 
-    comps, per_set = [], {}
+    comps, per_set, preds = [], {}, {}
     for name in sets:
-        comp, per_set[name] = fit_feature_set(name, train, val, test, emb_cols, args, out)
+        comp, per_set[name], preds[name] = fit_feature_set(name, train, val, test, emb_cols, args, out)
         comps.append(comp)
     comparison = pd.concat(comps, ignore_index=True)
     comparison.to_csv(os.path.join(out, "comparison.csv"), index=False)
+    vs_full = compare_with_full(preds, args.seed)
+    if len(vs_full):
+        vs_full.to_csv(os.path.join(out, "vs_full.csv"), index=False)
 
     df[["pid", "split"] + FTV + MISSING].to_csv(os.path.join(out, "features.csv"), index=False)
     fix = df[df.pid.isin(SPACING_FIX)]
@@ -371,9 +477,9 @@ def main(argv=None):
         os.path.join(out, "ftv_t0_corrections.csv"), index=False)
     cfg = dict(vars(args), feature_sets=per_set, n=dict(train=len(train), val=len(val), test=len(test)),
                manifest_visits=n_manifest, stream_problems=problems,
-               sklearn=sklearn.__version__, md5={k: md5(p) for k, p in dict(
+               sklearn=sklearn.__version__, md5={**{k: md5(p) for k, p in dict(
                    cohort=args.cohort, embeddings=args.embeddings, **({"kinetic": args.kinetic} if args.kinetic else {}),
-                   index=os.path.join(args.tensors, "tensors_index.csv")).items()})
+                   index=os.path.join(args.tensors, "tensors_index.csv")).items()}, **cnn_md5})
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -387,11 +493,19 @@ def main(argv=None):
         if n_edge:
             print(f"WARNING: {name}: {n_edge}/{len(c['oof_fold_C'])} outer folds chose a C at an edge of the grid "
                   f"(fold C: {', '.join(f'{x:g}' for x in c['oof_fold_C'])})")
+    if len(vs_full):
+        print("\nvs full (paired, same patients; descriptive, unadjusted):")
+        print(vs_full.round(3).to_string(index=False))
+    for name, c in per_set.items():
+        if abs(c["p_oof_mean"] - 0.5) > 0.1:
+            print(f"WARNING: {name}: mean train OOF p = {c['p_oof_mean']:.3f}, far from the balanced 0.5 assumed by "
+                  "the step-05 prior shift")
     low = comparison[(comparison.split == "train_oof") & (comparison.p_sd < MIN_SD)]
     for name, sd in zip(low.feature_set, low.p_sd):
         print(f"WARNING: {name}: SD of the train p_teacher = {sd:.3f}: almost constant, distilling it only pulls "
               "the student to 0.5 (C too small?)")
-    print(f"-> {out}  (step 05 reads {os.path.join(out, 'full', 'targets_train.csv')})")
+    print(f"-> {out}  (step 05 reads {os.path.join(out, '<feature_set>', 'targets_train.csv')}, "
+          "--teacher-feature-set; default full)")
     return comparison
 
 

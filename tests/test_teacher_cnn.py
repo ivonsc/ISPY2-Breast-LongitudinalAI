@@ -19,6 +19,7 @@ def _load(name, file):
 
 step04c = _load("step04c", "04c_teacher_longitudinal_cnn.py")
 step05 = _load("step05", "05_train_student.py")
+step04 = _load("step04", "04_train_teacher.py")
 from test_kinetic_features import _visit_data  # noqa: E402
 from test_train_teacher import make_fake_teacher_data  # noqa: E402
 
@@ -104,3 +105,77 @@ def test_t0_only_ignores_later_visits(data):
     b = run(data, "b", "--feature-sets", "t0_only", "--kinetic", str(kin))
     pa, pb = (pd.read_csv(x / "t0_only" / "predictions.csv") for x in (a, b))
     np.testing.assert_allclose(pa.p_teacher, pb.p_teacher, atol=1e-6)
+
+
+def _kin(data):
+    from test_kinetic_features import run04b
+    run04b(data)
+    return data / "res" / "04b_kinetic_features" / "default" / "kinetic_features.csv"
+
+
+def test_fold_model_val_test_predictions(data):
+    out = run(data, "a", "--feature-sets", "longitudinal", "--folds", "3")
+    p = pd.read_csv(out / "longitudinal" / "predictions.csv")
+    tr = p[p.split == "train"]
+    np.testing.assert_allclose(tr.p_teacher_folds, tr.p_teacher)                 # train: OOF
+    f = pd.read_csv(out / "longitudinal" / "fold_predictions.csv")
+    assert set(f.split) == {"val", "test"} and sorted(f.fold.unique()) == [0, 1, 2]
+    mean = f.groupby("pid").p.mean()
+    vt = p[p.split != "train"].set_index("pid")
+    np.testing.assert_allclose(vt.p_teacher_folds, mean.loc[vt.index])
+    assert not np.allclose(vt.p_teacher_folds, vt.p_teacher)                    # not the final models
+    m = pd.read_csv(out / "longitudinal" / "metrics.csv")
+    assert list(m.split) == ["train_oof", "val", "val_folds"]
+
+
+def test_full_kin_cnn_in_step04(data):
+    """full_kin_cnn = full_kin + logit of the 04c CNN (train OOF, val / test fold mean); step-05 readable."""
+    from test_train_teacher import run as run04
+    kin = _kin(data)
+    cnn = run(data, "c", "--feature-sets", "longitudinal", "--folds", "3", "--kinetic", str(kin))
+    out = run04(data, "s", "--kinetic", str(kin), "--cnn-teacher", str(cnn))
+    c = pd.read_csv(out / "comparison.csv")
+    assert set(c.feature_set) == {"clinical", "clinical_emb", "clinical_ftv", "full", "full_kin", "full_kin_cnn"}
+    assert (c[c.feature_set.isin(["full_kin", "full_kin_cnn"])].role == "candidate").all()
+    nf = c.groupby("feature_set").n_features.first()
+    assert nf["full_kin_cnn"] == nf["full_kin"] + 1
+    assert "cnn_logit" in set(pd.read_csv(out / "full_kin_cnn" / "coefficients.csv").feature)
+    v = pd.read_csv(out / "vs_full.csv")
+    assert len(v) == 2 * 5 and "full" not in set(v.feature_set)
+    assert v[~v.comparable][["feature_set", "split"]].values.tolist() == [["full_kin_cnn", "train_oof"]]
+    # the feature: logit of the OOF p on train, of the fold-model mean on val / test
+    p = pd.read_csv(cnn / "longitudinal" / "predictions.csv").set_index("pid").p_teacher_folds
+    df = pd.read_csv(out / "features.csv")
+    args = type("A", (), dict(cohort=str(data / "cohort.csv"), tensors=str(data / "tens"), kinetic=str(kin),
+                              folds=3, seed=0))
+    coh = pd.read_csv(data / "cohort.csv").set_index("pid")
+    df["pCR"] = coh.pCR.reindex(df.pid).to_numpy()
+    df.loc[df.split == "test", "pCR"] = np.nan
+    z, _, _ = step04.load_cnn_teacher(str(cnn), "longitudinal", df, args)
+    q = p.reindex(df.pid).clip(1e-6, 1 - 1e-6).to_numpy()
+    np.testing.assert_allclose(z, np.log(q / (1 - q)))
+    t, cfg, _ = step05.load_teacher_targets(str(out), "full_kin_cnn")             # step-05 compatible
+    assert len(t) == int((df.split == "train").sum())
+    assert abs(t.p_teacher.mean() - 0.5) < 0.2                                  # balanced LR (prior shift holds)
+    assert json.loads((out / "config.json").read_text())["md5"]["cnn_predictions"]
+
+
+def test_cnn_teacher_refusals(data):
+    from test_train_teacher import run as run04
+    kin = _kin(data)
+    cnn2 = run(data, "f2", "--feature-sets", "longitudinal", "--folds", "2", "--kinetic", str(kin))
+    with pytest.raises(SystemExit, match="outer folds differ"):
+        run04(data, "x", "--kinetic", str(kin), "--cnn-teacher", str(cnn2))          # step 04 uses 3 folds
+    seed1 = run(data, "s1", "--feature-sets", "longitudinal", "--folds", "3", "--kinetic", str(kin), "--seed", "1")
+    with pytest.raises(SystemExit, match="outer folds differ"):
+        run04(data, "x1", "--kinetic", str(kin), "--cnn-teacher", str(seed1))         # same folds, other seed
+    nokin = run(data, "nk", "--feature-sets", "longitudinal", "--folds", "3")
+    with pytest.raises(SystemExit, match="without --kinetic"):
+        run04(data, "x2", "--kinetic", str(kin), "--cnn-teacher", str(nokin))
+    with pytest.raises(SystemExit, match="needs --cnn-teacher and --kinetic"):
+        run04(data, "y", "--cnn-teacher", str(cnn2))
+    cnn3 = run(data, "f3", "--feature-sets", "longitudinal", "--folds", "3", "--kinetic", str(kin))
+    pr = pd.read_csv(cnn3 / "longitudinal" / "predictions.csv").drop(columns="p_teacher_folds")
+    pr.to_csv(cnn3 / "longitudinal" / "predictions.csv", index=False)                # a pre-2026-12-25 04c run
+    with pytest.raises(SystemExit, match="p_teacher_folds"):
+        run04(data, "z", "--kinetic", str(kin), "--cnn-teacher", str(cnn3))

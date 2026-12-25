@@ -7,6 +7,9 @@
 #   PE   = (S1 - S0) / S0            peak (early) percent enhancement, as a fraction
 #   LE   = (S2 - S0) / S0            late enhancement
 #   SER  = (S1 - S0) / (S2 - S0)     signal enhancement ratio (NaN if |S2 - S0| < 1e-3 * S0)
+# SER is clipped to [SER_MIN, SER_MAX] = [0, 3] (fixed a priori 2026-12-25, methods review, before any full_kin result:
+# a denominator just above the NaN guard gives SER ~1e2-1e3, which would dominate a standardised LR; the clinical
+# range sits around 0.9 / 1.1); dSER uses the clipped values. ser_nan_<v> = SER NaN although PE exists (|S2 - S0| tiny).
 # Definitions fixed a priori (2026-12-24, before any result). Mean signals in the mask, not voxelwise ratios (robust
 # to noisy voxels with S0 ~ 0). Changes vs T0: d<feat>_Tk = <feat>_Tk - <feat>_T0.
 # Indicators per later visit: missing_Tk (no visit), voi_fallback_Tk (FTV < 0.5 ml: the slice came from the VOI box),
@@ -34,10 +37,12 @@ VISITS = ["T0", "T1", "T2", "T3"]
 LATER = VISITS[1:]
 FEATS = ["PE", "LE", "SER"]
 KIN = ([f"{f}_{v}" for v in VISITS for f in FEATS] + [f"d{f}_{v}" for v in LATER for f in FEATS])
-FLAGS = ["kin_nan_T0"] + [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan", "seg_excluded")]
+FLAGS = (["kin_nan_T0", "ser_nan_T0"]
+         + [f"{k}_{v}" for v in LATER for k in ("voi_fallback", "clamped", "kin_nan", "seg_excluded", "ser_nan")])
 # seg_excluded_<v> (2026-12-24): the 02e SEG of the visit did not pass the transposed-SEG checks -> no mask, kinetics
 # NaN (kin_nan = 1), counted as absent for kinetics only (missing_<v> stays the FTV / tensor presence)
 SER_EPS = 1e-3
+SER_MIN, SER_MAX = 0.0, 3.0
 
 
 # %%
@@ -50,7 +55,8 @@ def kinetics(x, mask):
     if s0 <= 0:
         return dict(PE=np.nan, LE=np.nan, SER=np.nan)
     den = s2 - s0
-    return dict(PE=(s1 - s0) / s0, LE=den / s0, SER=(s1 - s0) / den if abs(den) >= SER_EPS * s0 else np.nan)
+    ser = float(np.clip((s1 - s0) / den, SER_MIN, SER_MAX)) if abs(den) >= SER_EPS * s0 else np.nan
+    return dict(PE=(s1 - s0) / s0, LE=den / s0, SER=ser)
 
 
 def md5(path):
@@ -68,6 +74,7 @@ def build(coh, index, vm, args, excluded=frozenset()):
         for f, v in kinetics(x0, m0).items():
             r[f"{f}_T0"] = v
         r["kin_nan_T0"] = int(np.isnan(r["PE_T0"]))         # e.g. empty central-slice T0 mask (02d roi_fallback)
+        r["ser_nan_T0"] = int(np.isnan(r["SER_T0"]) and not np.isnan(r["PE_T0"]))
         for v in LATER:
             present = (pid, v) in idx.index
             r[f"missing_{v}"] = int(not present)
@@ -90,6 +97,7 @@ def build(coh, index, vm, args, excluded=frozenset()):
                     r[f"voi_fallback_{v}"] = int(mrow.voi_fallback)
                     r[f"clamped_{v}"] = int(mrow.clamped)
                     r[f"kin_nan_{v}"] = int(np.isnan(k["PE"]))
+            r[f"ser_nan_{v}"] = int(np.isnan(k["SER"]) and not np.isnan(k["PE"]))
             for f in FEATS:
                 r[f"{f}_{v}"] = k[f]
                 r[f"d{f}_{v}"] = k[f] - r[f"{f}_T0"]
@@ -146,7 +154,7 @@ def main(argv=None):
                            clamped=int(df[f"clamped_{v}"].sum()) if v != "T0" else 0,
                            PE_median=df[f"PE_{v}"].median(), SER_median=df[f"SER_{v}"].median()) for v in VISITS])
     s.to_csv(os.path.join(out, "summary.csv"), index=False)
-    cfg = dict(vars(args), n=len(df), ser_eps=SER_EPS, missing_masks=[list(p) for p in problems],
+    cfg = dict(vars(args), n=len(df), ser_eps=SER_EPS, ser_clip=[SER_MIN, SER_MAX], missing_masks=[list(p) for p in problems],
                md5=dict(cohort=md5(args.cohort), index=md5(os.path.join(args.tensors, "tensors_index.csv")),
                         t0_masks=md5(os.path.join(args.t0_masks, "masks_index.csv")),
                         visit_masks=md5(os.path.join(args.visit_masks, "visit_masks.csv"))))

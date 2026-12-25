@@ -21,6 +21,10 @@
 # Train probabilities: out-of-fold (--folds 5, stratified; each fold trains on the other 4/5). Final models on all of
 # train give the val probabilities ("model during treatment": val metrics only, reported) and the test probabilities
 # (saved for step 06; test labels are never read). Nothing is chosen on val.
+# The fold models also predict val and test (2026-12-25): predictions.csv column p_teacher_folds = OOF on train, mean
+# of the --folds fold models (each the --seeds ensemble) on val / test; fold_predictions.csv keeps them per fold. Step
+# 04 full_kin_cnn uses p_teacher_folds as a feature, so train (OOF, models fitted on 4/5 of train) and val / test (the
+# same fold models) come from models of the same kind. It does not change the training (same seeds, eval only).
 #
 # Usage:
 #     python scripts/04c_teacher_longitudinal_cnn.py --cohort results/cohort/default/cohort.csv \
@@ -29,8 +33,9 @@
 #         --kinetic results/04b_kinetic_features/default/kinetic_features.csv --device cuda --run-name v2
 # Outputs (results/04c_teacher_cnn/<run_name>/, an existing run is refused): config.json (step-05 compatible:
 #     feature_sets.<fs>.oof = true), rois.csv (per patient-visit: present, scale, ROI centre, padding), and per feature
-#     set <fs>/targets_train.csv (pid, fold, p_teacher), predictions.csv (pid, split, fold, p_teacher, complete_visits),
-#     metrics.csv (train OOF and val AUROC [CI], Brier, p_sd), history.csv
+#     set <fs>/targets_train.csv (pid, fold, p_teacher), predictions.csv (pid, split, fold, p_teacher, p_teacher_folds,
+#     complete_visits), fold_predictions.csv (pid, split, fold, p: val / test per fold model), metrics.csv (train OOF,
+#     val and val_folds AUROC [CI], Brier, p_sd, p_mean), history.csv
 
 # %%
 import argparse
@@ -334,10 +339,15 @@ def main(argv=None):
         cols = list(CLIN) + (step04.FTV + step04.MISSING if fs == "longitudinal" else ["FTV_T0"])
         if kin_cols:
             cols += [c for c in kin_cols if fs == "longitudinal" or c.endswith("_T0")]
-        log, p_oof, fold_id = [], np.zeros(len(tr)), np.zeros(len(tr), int)
+        log, p_oof, fold_id, fold_rows = [], np.zeros(len(tr)), np.zeros(len(tr), int), []
+        p_fold_va, p_fold_te = [], []
         for k, (a, b) in enumerate(folds):
-            ps = [fit_predict(X, P, D, y, tr[a], [tr[b]], cols, args, device, s, log)[0] for s in args.seeds]
-            p_oof[b], fold_id[b] = np.mean(ps, axis=0), k
+            ps = [fit_predict(X, P, D, y, tr[a], [tr[b], va, te], cols, args, device, s, log) for s in args.seeds]
+            p_oof[b], fold_id[b] = np.mean([p[0] for p in ps], axis=0), k
+            p_fold_va.append(np.mean([p[1] for p in ps], axis=0))
+            p_fold_te.append(np.mean([p[2] for p in ps], axis=0))
+            fold_rows += [pd.DataFrame(dict(pid=coh.pid[va], split="val", fold=k, p=p_fold_va[-1])),
+                          pd.DataFrame(dict(pid=coh.pid[te], split="test", fold=k, p=p_fold_te[-1]))]
             print(f"{fs} fold {k}: OOF AUROC {roc_auc_score(y[tr[b]], p_oof[b]):.3f} ({time.time() - t0:.0f} s)",
                   flush=True)
         ps = [fit_predict(X, P, D, y, tr, [va, te], cols, args, device, s, log) for s in args.seeds]
@@ -345,21 +355,27 @@ def main(argv=None):
         d = os.path.join(out, fs)
         os.makedirs(d, exist_ok=True)
         complete = (D[step04.MISSING].sum(axis=1) == 0).to_numpy()
-        pred = pd.concat([pd.DataFrame(dict(pid=coh.pid[tr], split="train", fold=fold_id, p_teacher=p_oof)),
-                          pd.DataFrame(dict(pid=coh.pid[va], split="val", fold=pd.NA, p_teacher=p_val)),
-                          pd.DataFrame(dict(pid=coh.pid[te], split="test", fold=pd.NA, p_teacher=p_te))])
+        pf_va, pf_te = np.mean(p_fold_va, axis=0), np.mean(p_fold_te, axis=0)
+        pred = pd.concat([pd.DataFrame(dict(pid=coh.pid[tr], split="train", fold=fold_id, p_teacher=p_oof,
+                                            p_teacher_folds=p_oof)),
+                          pd.DataFrame(dict(pid=coh.pid[va], split="val", fold=pd.NA, p_teacher=p_val,
+                                            p_teacher_folds=pf_va)),
+                          pd.DataFrame(dict(pid=coh.pid[te], split="test", fold=pd.NA, p_teacher=p_te,
+                                            p_teacher_folds=pf_te))])
         pred["complete_visits"] = pd.Series(complete, index=coh.pid).reindex(pred.pid).to_numpy()
         pred.to_csv(os.path.join(d, "predictions.csv"), index=False)
+        pd.concat(fold_rows).to_csv(os.path.join(d, "fold_predictions.csv"), index=False)
         pred[pred.split == "train"][["pid", "fold", "p_teacher"]].to_csv(os.path.join(d, "targets_train.csv"),
                                                                         index=False)
-        m = pd.DataFrame([metrics_row("train_oof", y[tr], p_oof, args.seed), metrics_row("val", y[va], p_val, args.seed)])
+        m = pd.DataFrame([metrics_row("train_oof", y[tr], p_oof, args.seed), metrics_row("val", y[va], p_val, args.seed),
+                          metrics_row("val_folds", y[va], pf_va, args.seed)])
         m.to_csv(os.path.join(d, "metrics.csv"), index=False)
         pd.DataFrame(log).to_csv(os.path.join(d, "history.csv"), index=False)
         if abs(m.p_mean[0] - 0.5) > 0.1:
             print(f"WARNING: {fs} mean OOF p = {m.p_mean[0]:.3f}, far from the balanced prior 0.5 assumed by the "
                   "step-05 prior shift: consider --teacher-prior none or note it")
         per_set[fs] = dict(oof=True, role=ROLE[fs], visits=SETS[fs], tabular=cols, n_tabular=len(cols),
-                           p_oof_mean=float(m.p_mean[0]),
+                           p_oof_mean=float(m.p_mean[0]), fold_val_test=True, val_folds_auroc=float(m.auroc[2]),
                            train_oof_auroc=float(m.auroc[0]), val_auroc=float(m.auroc[1]))
         print(f"{fs}: train OOF AUROC {m.auroc[0]:.3f}, val AUROC {m.auroc[1]:.3f} "
               f"[{m.auroc_ci_low[1]:.3f}, {m.auroc_ci_high[1]:.3f}] (val: reported only, nothing chosen on it)")
