@@ -16,8 +16,11 @@
 #                 (p_teacher_folds), i.e. models of the same kind as those behind the OOF values (fitted on 4/5 of
 #                 train), not the 04c final model. The 04c outer folds must be the ones of this run (same --folds,
 #                 --seed and train patients; checked, else refused).
-#   full_kin and full_kin_cnn are candidate teachers (role "candidate", 2026-12-25); "full" stays the teacher unless
-#   decided otherwise. vs_full.csv compares every set with full on the same patients (train_oof and val).
+#   Teacher rule (decided 2026-12-25 before any full_kin / full_kin_cnn result, rule (b)): full_kin replaces full as the
+#   step-05 teacher only if the paired bootstrap 95 % CI (2000 resamples, --seed) of AUROC(full_kin) - AUROC(full) on
+#   train_oof lies entirely above 0 (diff_ci_low > 0); otherwise full stays. full_kin_cnn is never the main teacher,
+#   only an ablation (role "ablation"). The decision is printed and stored in config.json (teacher_rule); val is not
+#   used for it. vs_full.csv compares every set with full on the same patients (train_oof and val).
 # FTV features (no T1–T3 embeddings, 2026-12-19: FTV does not depend on the image geometry):
 #   FTV_T0..T3                     ml
 #   FTV_Tk_logratio  (k = 1..3)    log(FTV_Tk + eps) - log(FTV_T0 + eps)     (eps = --ftv-eps, fixed a priori)
@@ -119,7 +122,7 @@ P_CLIP = 1e-6
 FEATURE_SETS = {"clinical": (False, False), "clinical_emb": (True, False),     # name -> (embedding, FTV)
                 "clinical_ftv": (False, True), "full": (True, True)}
 ROLE = {"clinical": "baseline", "clinical_emb": "baseline", "clinical_ftv": "ablation",
-        "full": "teacher", KIN_SET: "candidate", CNN_SET: "candidate"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
+        "full": "teacher", KIN_SET: "candidate", CNN_SET: "ablation"}       # "full" = the teacher of step 05, fixed 2026-12-19 before any result
 FTV_EPS = 0.01      # ml (~14 voxels of 0.6 x 0.6 x 2 mm), fixed a priori (2026-12-24) before seeing its effect
 MIN_SD = 0.05       # warning only
 C_GRID = [float(c) for c in np.logspace(-4, 4, 17)]
@@ -287,6 +290,20 @@ def compare_with_full(preds, seed):
                              diff=auc1 - auc2, diff_ci_low=lo, diff_ci_high=hi, delong_p=p,
                              comparable=not (name == CNN_SET and split == "train_oof")))   # stacking leak
     return pd.DataFrame(rows)
+
+
+def teacher_rule(vs_full):
+    """Rule (b), fixed 2026-12-25: full_kin replaces full iff the train_oof paired bootstrap CI of the AUROC gain
+    is entirely above 0. full_kin_cnn is never considered. None if full_kin or full is not in the run."""
+    r = vs_full[(vs_full.feature_set == KIN_SET) & (vs_full.split == "train_oof")] if len(vs_full) else vs_full
+    if not len(r):
+        return None
+    r = r.iloc[0]
+    return dict(rule="full_kin replaces full iff train_oof bootstrap 95% CI of AUROC(full_kin) - AUROC(full) > 0 "
+                     "(decided 2026-12-25 before results); full_kin_cnn ablation only",
+                teacher=KIN_SET if r.diff_ci_low > 0 else "full", auroc_full_kin=float(r.auroc),
+                auroc_full=float(r.auroc_full), diff=float(r["diff"]), diff_ci_low=float(r.diff_ci_low),
+                diff_ci_high=float(r.diff_ci_high))
 
 
 def load_cnn_teacher(path, fs, df, args):
@@ -469,6 +486,7 @@ def main(argv=None):
     vs_full = compare_with_full(preds, args.seed)
     if len(vs_full):
         vs_full.to_csv(os.path.join(out, "vs_full.csv"), index=False)
+    rule = teacher_rule(vs_full)
 
     df[["pid", "split"] + FTV + MISSING].to_csv(os.path.join(out, "features.csv"), index=False)
     fix = df[df.pid.isin(SPACING_FIX)]
@@ -476,7 +494,7 @@ def main(argv=None):
                       factor=[SPACING_FIX[p][1] for p in fix.pid], FTV_T0=fix.FTV_T0)).to_csv(
         os.path.join(out, "ftv_t0_corrections.csv"), index=False)
     cfg = dict(vars(args), feature_sets=per_set, n=dict(train=len(train), val=len(val), test=len(test)),
-               manifest_visits=n_manifest, stream_problems=problems,
+               manifest_visits=n_manifest, stream_problems=problems, teacher_rule=rule,
                sklearn=sklearn.__version__, md5={**{k: md5(p) for k, p in dict(
                    cohort=args.cohort, embeddings=args.embeddings, **({"kinetic": args.kinetic} if args.kinetic else {}),
                    index=os.path.join(args.tensors, "tensors_index.csv")).items()}, **cnn_md5})
@@ -496,6 +514,12 @@ def main(argv=None):
     if len(vs_full):
         print("\nvs full (paired, same patients; descriptive, unadjusted):")
         print(vs_full.round(3).to_string(index=False))
+    if rule:
+        print(f"\nTEACHER RULE (b, fixed 2026-12-25): train_oof AUROC full_kin {rule['auroc_full_kin']:.3f} vs full "
+              f"{rule['auroc_full']:.3f}, difference {rule['diff']:+.3f} [95 % CI {rule['diff_ci_low']:+.3f}, "
+              f"{rule['diff_ci_high']:+.3f}] -> step-05 teacher = {rule['teacher']} "
+              f"({'CI above 0' if rule['teacher'] == KIN_SET else 'CI not above 0: full stays'}); "
+              f"full_kin_cnn: ablation only. Step 05: --teacher-feature-set {rule['teacher']} (TEACHER_FS)")
     for name, c in per_set.items():
         if abs(c["p_oof_mean"] - 0.5) > 0.1:
             print(f"WARNING: {name}: mean train OOF p = {c['p_oof_mean']:.3f}, far from the balanced 0.5 assumed by "

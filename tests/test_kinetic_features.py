@@ -71,7 +71,7 @@ def run04b(root, *extra):
                          str(root / "m0"), "--visit-masks", str(root / "vm"), "--results", str(root / "res"), *extra])
 
 
-def test_kinetic_cli_and_full_kin(tmp_path):
+def test_kinetic_cli_and_full_kin(tmp_path, capsys):
     make_fake_teacher_data(tmp_path)
     vm = _visit_data(tmp_path)
     df = run04b(tmp_path)
@@ -93,8 +93,21 @@ def test_kinetic_cli_and_full_kin(tmp_path):
     coef = pd.read_csv(out / "full_kin" / "coefficients.csv")
     assert {"SER_T0", "dPE_T1", "dLE_T3", "dSER_T2", "clamped_T1", "seg_excluded_T1", "kin_nan_T0",
             "voi_fallback_T2", "ser_nan_T1"} <= set(coef.feature)
-    assert pd.read_csv(out / "vs_full.csv").comparable.all()                    # only full_kin_cnn train_oof is not
     v = pd.read_csv(out / "vs_full.csv")
+    assert v.comparable.all()                                                   # only full_kin_cnn train_oof is not
+    import json
+    rule = json.load(open(out / "config.json"))["teacher_rule"]
+    printed = capsys.readouterr().out
+    assert "TEACHER RULE" in printed and f"step-05 teacher = {rule['teacher']}" in printed and "95 % CI" in printed
+    r = v[(v.feature_set == "full_kin") & (v.split == "train_oof")].iloc[0]
+    assert rule["diff_ci_low"] == pytest.approx(r.diff_ci_low)
+    assert rule["teacher"] == ("full_kin" if r.diff_ci_low > 0 else "full")
+    vv = v.copy()
+    vv.loc[(vv.feature_set == "full_kin") & (vv.split == "train_oof"), ["diff_ci_low", "diff_ci_high"]] = [0.01, 0.2]
+    assert step04.teacher_rule(vv)["teacher"] == "full_kin"
+    vv.loc[(vv.feature_set == "full_kin") & (vv.split == "train_oof"), "diff_ci_low"] = 0.0      # strictly above 0
+    assert step04.teacher_rule(vv)["teacher"] == "full"
+    assert step04.teacher_rule(v[v.feature_set != "full_kin"]) is None
     assert set(v.feature_set) == {"clinical", "clinical_emb", "clinical_ftv", "full_kin"}
     assert set(v.split) == {"train_oof", "val"} and v.delong_p.between(0, 1).all()
     np.testing.assert_allclose(v["diff"], v.auroc - v.auroc_full)

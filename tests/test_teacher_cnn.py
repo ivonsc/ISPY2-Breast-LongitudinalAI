@@ -136,7 +136,7 @@ def test_full_kin_cnn_in_step04(data):
     out = run04(data, "s", "--kinetic", str(kin), "--cnn-teacher", str(cnn))
     c = pd.read_csv(out / "comparison.csv")
     assert set(c.feature_set) == {"clinical", "clinical_emb", "clinical_ftv", "full", "full_kin", "full_kin_cnn"}
-    assert (c[c.feature_set.isin(["full_kin", "full_kin_cnn"])].role == "candidate").all()
+    assert c.groupby("feature_set").role.first()[["full_kin", "full_kin_cnn"]].tolist() == ["candidate", "ablation"]
     nf = c.groupby("feature_set").n_features.first()
     assert nf["full_kin_cnn"] == nf["full_kin"] + 1
     assert "cnn_logit" in set(pd.read_csv(out / "full_kin_cnn" / "coefficients.csv").feature)
