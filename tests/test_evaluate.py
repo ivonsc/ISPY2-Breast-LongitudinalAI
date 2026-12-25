@@ -281,3 +281,65 @@ def test_teacher_cohort_mismatch_refused(data):
     (data / "teacher" / "config.json").write_text(json.dumps(t))
     with pytest.raises(SystemExit, match="step-04 run"):
         run(data, "h")
+
+
+def test_teacher_v2_row(data):
+    v2 = data / "v2"
+    (v2 / "longitudinal").mkdir(parents=True)
+    coh = pd.read_csv(data / "cohort.csv")
+    vt = coh[coh.split.isin(["val", "test"])]
+    pd.DataFrame(dict(pid=vt.pid, split=vt.split, fold=pd.NA, p_teacher=np.linspace(.1, .9, len(vt)))).to_csv(
+        v2 / "longitudinal" / "predictions.csv", index=False)
+    (v2 / "config.json").write_text(json.dumps(dict(md5=dict(cohort=step06.md5(data / "cohort.csv")))))
+    out = run(data, "v2", "--teacher-v2", str(v2))
+    m = pd.read_csv(out / "main_table.csv")
+    assert list(m.id[:10]) == ["a", "b", "c", "d", "e", "f", "d0", "g", "g2", "h"]
+    assert m.set_index("id").uses_T1_T3["g2"] and "gs" not in set(m.id)
+    assert m.uses_T1_T3.sum() == 2                                                # g and g2 only
+
+
+def _kin_teacher(data, selected):
+    """A step-04 run kin_v2 (base sets + full_kin, teacher_rule) and the three students retargeted to it."""
+    import shutil
+    kin = data / "kin_v2"
+    shutil.copytree(data / "teacher", kin)
+    shutil.copytree(kin / "full", kin / "full_kin")
+    pk = pd.read_csv(kin / "full_kin" / "predictions.csv")
+    pk["p_teacher"] = pk.p_teacher[::-1].to_numpy()                                # distinguishable from full
+    pk.to_csv(kin / "full_kin" / "predictions.csv", index=False)
+    cfg = json.loads((kin / "config.json").read_text())
+    cfg["feature_sets"]["full_kin"] = dict(selected_C=0.1, oof_fold_C=[0.1] * 5)
+    cfg["teacher_rule"] = dict(teacher=selected, diff_ci_low=0.01 if selected == "full_kin" else -0.02,
+                               diff_ci_high=0.05)
+    (kin / "config.json").write_text(json.dumps(cfg))
+    for run_, fs in (("student", selected), ("control", "clinical_emb"), ("image", selected)):
+        c = json.loads((data / run_ / "config.json").read_text())
+        c["teacher"], c["teacher_feature_set"] = str(kin), fs
+        c["md5"]["teacher_targets"] = step06.md5(kin / fs / "targets_train.csv")
+        (data / run_ / "config.json").write_text(json.dumps(c))
+    return kin
+
+
+def test_new_teacher_row_gs_and_rule_b(data):
+    kin = _kin_teacher(data, "full_kin")
+    with pytest.raises(SystemExit, match="teacher rule"):                         # rule selected full_kin
+        run(data, "x", "--student-teacher", str(kin))
+    with pytest.raises(SystemExit, match="ablation only"):
+        run(data, "y", "--student-teacher", str(kin), "--main-fs", "full_kin_cnn")
+    out = run(data, "k", "--student-teacher", str(kin), "--main-fs", "full_kin")
+    m = pd.read_csv(out / "main_table.csv").set_index("id")
+    assert list(m.index[:9]) == ["a", "b", "c", "d", "e", "f", "d0", "g", "gs"]
+    assert m.model["gs"] == "teacher_full_kin" and m.uses_T1_T3["gs"] and m.uses_T1_T3.sum() == 2
+    P = pd.read_csv(out / "predictions.csv").set_index("pid")
+    pk = pd.read_csv(kin / "full_kin" / "predictions.csv").set_index("pid").p_teacher
+    np.testing.assert_allclose(P.teacher_full_kin, pk.reindex(P.index))
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["main_fs"] == "full_kin" and cfg["rows_added"] == ["gs"] and cfg["md5"]["teacher_main"]
+
+
+def test_rule_b_keeps_full(data):
+    kin = _kin_teacher(data, "full")
+    with pytest.raises(SystemExit, match="teacher rule"):
+        run(data, "x", "--student-teacher", str(kin), "--main-fs", "full_kin")
+    out = run(data, "k", "--teacher", str(kin))                                   # everything from kin_v2
+    assert "gs" not in set(pd.read_csv(out / "main_table.csv").id)

@@ -142,7 +142,8 @@ def md5(path):
 
 
 def load_teacher_targets(teacher_dir, feature_set="full"):
-    """Train out-of-fold p_teacher of step 04; refuses runs that counted unfinished visits as absent."""
+    """Train out-of-fold p_teacher of step 04 (LR) or 04c (longitudinal CNN, teacher v2); refuses runs that counted
+    unfinished visits as absent."""
     cfg_path = os.path.join(teacher_dir, "config.json")
     path = os.path.join(teacher_dir, feature_set, "targets_train.csv")
     for p in (cfg_path, path):
@@ -152,7 +153,8 @@ def load_teacher_targets(teacher_dir, feature_set="full"):
         cfg = json.load(f)
     if cfg.get("allow_incomplete") or cfg.get("stream_problems"):
         raise SystemExit(f"{teacher_dir} was built with --allow-incomplete or with stream problems: not a teacher")
-    if "oof_fold_C" not in cfg.get("feature_sets", {}).get(feature_set, {}):
+    fs_cfg = cfg.get("feature_sets", {}).get(feature_set, {})
+    if "oof_fold_C" not in fs_cfg and not fs_cfg.get("oof"):     # oof: step-04c CNN teacher (out-of-fold)
         raise SystemExit(f"{teacher_dir} predates the nested-CV step 04 (C chosen on val AUROC): rerun step 04")
     t = pd.read_csv(path)
     if list(t) != ["pid", "fold", "p_teacher"] or t.pid.duplicated().any() or not t.p_teacher.between(0, 1).all():

@@ -5,6 +5,10 @@
 #     DATA_ROOT=/path/to/ispy2pcr_data sbatch slurm/04_train_teacher.sbatch
 # Optional: RUN_NAME (default nested_cv; an existing run folder is refused), SEED (default 0), EMBEDDINGS (default the step-03 rdlab run emb_T0),
 # COHORT, TENSORS, EXTRA (more arguments for the script, e.g. "--missing exclude").
+# teacher-v2: KINETIC (04b kinetic_features.csv) adds full_kin; CNN_TEACHER (04c run saved with p_teacher_folds, same
+# --folds / --seed) adds full_kin_cnn (needs KINETIC). The four base sets are refitted in the same run (same folds):
+#     KINETIC=results/04b_kinetic_features/v2clip/kinetic_features.csv CNN_TEACHER=results/04c_teacher_cnn/v2f \
+#         RUN_NAME=kin_v2 DATA_ROOT=... sbatch slurm/04_train_teacher.sbatch
 # The conda environment is not activated: its python is called directly (source does not work with --wrap).
 #SBATCH --job-name=04_teacher
 #SBATCH --nodelist=node101
@@ -24,9 +28,13 @@ TENSORS=${TENSORS:-$DATA_ROOT/tensors}
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-4}
 
 echo "Job ${SLURM_JOB_ID:-local} on $(hostname) | $(date) | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
-for f in "$COHORT" "$EMBEDDINGS" "$TENSORS/tensors_index.csv" "$TENSORS/idc_manifest.csv"; do
+OPT=()
+[ -n "${KINETIC:-}" ] && OPT+=(--kinetic "$KINETIC")
+[ -n "${CNN_TEACHER:-}" ] && OPT+=(--cnn-teacher "$CNN_TEACHER")
+for f in "$COHORT" "$EMBEDDINGS" "$TENSORS/tensors_index.csv" "$TENSORS/idc_manifest.csv" ${KINETIC:-} \
+         ${CNN_TEACHER:+$CNN_TEACHER/config.json}; do
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 "$PY" scripts/04_train_teacher.py --cohort "$COHORT" --embeddings "$EMBEDDINGS" --tensors "$TENSORS" \
-    --run-name "${RUN_NAME:-nested_cv}" --seed "${SEED:-0}" ${EXTRA:-}
+    --run-name "${RUN_NAME:-nested_cv}" --seed "${SEED:-0}" ${OPT[@]+"${OPT[@]}"} ${EXTRA:-}
 echo "Done $(date)"

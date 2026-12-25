@@ -8,6 +8,9 @@
 # WEIGHTS, CBMS_EMB (space-separated CBMS mri_embeddings_{val,test}.csv to check the CBMS CNN probabilities; optional;
 # never df_img_*.csv, which come from the SSL model; default $DATA_ROOT/cbms/mri_embeddings_{val,test}.csv if present),
 # EXPECT_CBMS (expected CBMS CNN val AUROC, default 0.5592),
+# STUDENT_TEACHER (teacher run of the three students if not TEACHER, e.g. results/04_train_teacher/kin_v2), MAIN_FS
+# (teacher feature set of STUDENT and STUDENT_IMAGE, default full; full_kin only if the step-04 teacher rule (b)
+# selected it), CONTROL_FS (default clinical_emb), TEACHER_V2 (04c run: adds row g2),
 # REASON (text for --additional-run-reason: a second run under 06_evaluate is refused without it), EXTRA.
 # The conda environment is not activated: its python is called directly.
 #SBATCH --job-name=06_evaluate
@@ -41,6 +44,9 @@ CBMS_EMB=${CBMS_EMB:-$(ls "$DATA_ROOT"/cbms/mri_embeddings_val.csv "$DATA_ROOT"/
 CHECK=(--expected-cbms-val-auroc "${EXPECT_CBMS:-0.5592}")      # (c) = published CNN, checked on val before test
 [ -n "${CBMS_EMB// /}" ] && CHECK+=(--cbms-emb-csv $CBMS_EMB) || echo "WARNING: no CBMS embedding CSVs: only the val AUROC check of (c)"
 [ -n "${REASON:-}" ] && CHECK+=(--additional-run-reason "$REASON")
+[ -n "${STUDENT_TEACHER:-}" ] && CHECK+=(--student-teacher "$STUDENT_TEACHER")
+[ -n "${TEACHER_V2:-}" ] && CHECK+=(--teacher-v2 "$TEACHER_V2")
+CHECK+=(--main-fs "${MAIN_FS:-full}" --control-fs "${CONTROL_FS:-clinical_emb}")
 "$PY" scripts/06_evaluate.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" --student-image "$STUDENT_IMAGE" \
     --tensors "$TENSORS" --weights "$WEIGHTS" --device cpu --run-name "${RUN_NAME:-final}" --seed "${SEED:-0}" \
     ${CHECK[@]+"${CHECK[@]}"} ${EXTRA:-}

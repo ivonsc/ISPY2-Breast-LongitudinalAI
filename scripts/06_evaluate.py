@@ -22,6 +22,10 @@
 #   d0 clinical+student_img   fusion of the clinical LR and the image-only student at its selected lambda
 #                             (ablation: clinical variables late-fused instead of inside the network)
 #   g  teacher_full           step-04 full teacher: uses T1-T3 at test time -> upper bound, not deployable
+#   gs teacher_<main_fs>      only if the students' teacher is not (--teacher, full), e.g. full_kin of the step-04
+#                             run kin_v2 (teacher rule b): that teacher, uses T1-T3 -> upper bound
+#   g2 teacher_v2             only with --teacher-v2: 04c longitudinal CNN (not a teacher of the students, decided
+#                             2026-12-25), final models, uses T1-T3 -> model during treatment / upper bound
 #   h  late_fusion_cbms       CBMS late fusion re-evaluated: a * p_clin + (1 - a) * p_cnn_cbms, a in 0..1 (101
 #                             values) by val AUROC (first maximum, as CBMS A2), p_clin = the clinical LR above.
 #                             p_clin is at the balanced 50 % prior and p_cnn at the train prior, so this alpha is
@@ -43,9 +47,12 @@
 #   teachers were fitted with class_weight="balanced" (50 % prior), so their Brier / calibration reflect that
 #   prior; AUROC and the val-chosen threshold do not depend on it.
 #
-# Guards: the step-04 run must be nested-CV; the main student must use the "full" teacher and the control the
-# "clinical_emb" teacher of the SAME step-04 run (both multimodal; the image run image-only, full teacher, same
-# recipe / ROI / lambdas / seeds / tensors / masks), whose targets must be unchanged since (md5), with the same cohort
+# Guards: the step-04 run must be nested-CV; the main student must use the --main-fs teacher (default full) and the
+# control the --control-fs teacher (default clinical_emb) of the SAME teacher run (--student-teacher, default
+# --teacher; both multimodal; the image run image-only, same teacher and feature set as the main student, same
+# recipe / ROI / lambdas / seeds / tensors / masks). Teacher rule (b) (2026-12-25): --main-fs must be the feature set
+# the step-04 run selected (config teacher_rule: full, or full_kin if its train_oof CI vs full is above 0), and
+# full_kin_cnn is refused as main teacher. whose targets must be unchanged since (md5), with the same cohort
 # and tensors index (md5) and otherwise identical step-05 settings; every val/test patient must have every
 # prediction and an ok T0 row. Test is
 # evaluated once: an existing run folder is refused, and a second run under 06_evaluate needs
@@ -115,6 +122,16 @@ MODELS = [  # id, name, fit, description
     ("student_img", "student_img", "image only", "image-only student alone, selected lambda (supplementary)"),
 ]
 COMPARISONS = [("d", "c"), ("d", "e"), ("d", "f"), ("d", "d0"), ("e", "d0"), ("d", "a"), ("e", "a")]
+G2 = ("g2", "teacher_v2", "train (fixed schedule)", "longitudinal CNN teacher (04c, not a teacher of the students): "
+      "uses T1-T3 at test (model during treatment / upper bound)")
+UPPER_BOUND = ("g", "gs", "g2")        # rows that use T1-T3 at test time
+NEVER_MAIN = ("full_kin_cnn",)         # teacher rule (b), 2026-12-25: ablation only, never the students' main teacher
+
+
+def gs_row(main_fs):
+    """Row gs: the students' main teacher when it is not the step-04 full teacher of row g."""
+    return ("gs", f"teacher_{main_fs}", "train (OOF teacher run)",
+            f"the students' main teacher ({main_fs}): uses T1-T3 at test (upper bound)")
 
 
 # %%
@@ -183,6 +200,26 @@ def load_teacher(run):
         p = pd.read_csv(os.path.join(run, fs, "predictions.csv"))
         out[fs] = p[p.split.isin(["val", "test"])].set_index("pid").p_teacher
     return out, cfg
+
+
+def check_teacher_rule(run, main_fs):
+    """Teacher rule (b), decided 2026-12-25 before any result: full_kin_cnn is never the main teacher; if the
+    step-04 run stored teacher_rule, the students' main feature set must be the one it selected (full | full_kin)."""
+    if main_fs in NEVER_MAIN:
+        raise SystemExit(f"--main-fs {main_fs}: ablation only, never the students' main teacher (rule b, 2026-12-25)")
+    rule = read_json(os.path.join(run, "config.json")).get("teacher_rule")
+    if rule and main_fs != rule["teacher"]:
+        raise SystemExit(f"{run}: teacher rule (b) selected '{rule['teacher']}' (train_oof CI of full_kin - full "
+                         f"[{rule['diff_ci_low']:+.3f}, {rule['diff_ci_high']:+.3f}]), not --main-fs {main_fs}")
+
+
+def read_teacher_preds(run, feature_set, cohort_md5):
+    """Val / test p_teacher of a teacher run (step 04 or 04c) trained on this cohort (md5)."""
+    cfg = read_json(os.path.join(run, "config.json"))
+    if cfg.get("md5", {}).get("cohort") != cohort_md5:
+        raise SystemExit(f"--cohort is not the cohort {run} was trained with (md5)")
+    p = pd.read_csv(os.path.join(run, feature_set, "predictions.csv"))
+    return p[p.split.isin(["val", "test"])].set_index("pid").p_teacher
 
 
 SAME_SETTINGS = ["init", "seeds", "lambdas", "temperature", "teacher_prior", "lr", "batch_size", "max_epochs",
@@ -299,7 +336,7 @@ def evaluate(P, coh, args, models=None):
         yt, pt = y[test], p[test]
         lo, hi = bootstrap_ci(yt, pt, n_boot=args.n_boot, seed=args.seed)
         ci, cs = calibration_fit(yt, pt)
-        rows.append(dict(id=mid, model=name, fit=fit, description=desc, uses_T1_T3=mid == "g",
+        rows.append(dict(id=mid, model=name, fit=fit, description=desc, uses_T1_T3=mid in UPPER_BOUND,
                          val_auroc=roc_auc_score(y[val], p[val]), n_test=len(yt), n_pcr_test=int(yt.sum()),
                          auroc=roc_auc_score(yt, pt), auroc_ci_low=lo, auroc_ci_high=hi,
                          brier=brier_score_loss(yt, pt), calib_intercept=ci, calib_slope=cs,
@@ -345,6 +382,12 @@ def main(argv=None):
     ap.add_argument("--expected-cbms-val-auroc", type=float, default=None,
                     help="stop (before any test metric) if the CBMS CNN val AUROC differs by > 0.002 (rdlab: 0.5592)")
     ap.add_argument("--l0-tol", type=float, default=1e-4, help="warning tolerance, main vs control at lambda = 0")
+    ap.add_argument("--student-teacher", help="teacher run of the three students if not --teacher (e.g. the step-04 "
+                    "run kin_v2); rows a, b, g and p_clin always come from --teacher")
+    ap.add_argument("--main-fs", default="full", help="teacher feature set of --student and --student-image: full or "
+                    "full_kin, as the step-04 teacher rule (b) selected (checked); never full_kin_cnn")
+    ap.add_argument("--control-fs", default="clinical_emb", help="teacher feature set of --control (default %(default)s)")
+    ap.add_argument("--teacher-v2", help="optional 04c run: adds row g2 (longitudinal CNN, uses T1-T3; not a teacher)")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--calibration-bins", type=int, default=5)
     ap.add_argument("--device", default="cpu")
@@ -375,9 +418,20 @@ def main(argv=None):
 
     teacher, tcfg = load_teacher(args.teacher)
     cohort_md5 = md5(args.cohort)
-    student, scfg = load_student(args.student, args.teacher, "full", cohort_md5)
-    control, ccfg = load_student(args.control, args.teacher, "clinical_emb", cohort_md5)
-    image, icfg = load_student(args.student_image, args.teacher, "full", cohort_md5, inputs="image")
+    st_teacher = args.student_teacher or args.teacher
+    check_teacher_rule(st_teacher, args.main_fs)
+    student, scfg = load_student(args.student, st_teacher, args.main_fs, cohort_md5)
+    control, ccfg = load_student(args.control, st_teacher, args.control_fs, cohort_md5)
+    # d0 is the image-only twin of d: same teacher run and feature set, only the inputs differ
+    image, icfg = load_student(args.student_image, st_teacher, args.main_fs, cohort_md5, inputs="image")
+    models = list(MODELS)
+    extra_rows = {}
+    if os.path.realpath(st_teacher) != os.path.realpath(args.teacher) or args.main_fs != "full":
+        extra_rows["gs"] = read_teacher_preds(st_teacher, args.main_fs, cohort_md5)
+        models.insert([m[0] for m in models].index("g") + 1, gs_row(args.main_fs))
+    if args.teacher_v2:
+        extra_rows["g2"] = read_teacher_preds(args.teacher_v2, "longitudinal", cohort_md5)
+        models.insert([m[0] for m in models].index("h"), G2)
     diff = [k for k in SAME_SETTINGS if scfg.get(k) != ccfg.get(k)]
     diff += [f"md5 {k}" for k in SAME_MD5 if scfg["md5"].get(k) != ccfg["md5"].get(k)]
     if diff:
@@ -430,7 +484,13 @@ def main(argv=None):
         if (chk.max_abs_diff > 1e-3).any() or chk.n.eq(0).any():
             raise SystemExit("our CBMS CNN probabilities do not match the CBMS CSVs: nothing written")
     P, fits = build_predictions(coh, teacher, student, control, image, cnn, y_val)
-    main_t, comp, sub, cal = evaluate(P, coh, args)
+    names = {m[0]: m[1] for m in models}
+    for mid, s_ in extra_rows.items():
+        miss = set(coh.pid) - set(s_.index)
+        if miss:
+            raise SystemExit(f"{names[mid]}: no prediction for {len(miss)} val/test patients, e.g. {sorted(miss)[:3]}")
+        P[names[mid]] = s_.reindex(coh.pid).to_numpy(float)
+    main_t, comp, sub, cal = evaluate(P, coh, args, models=models)
 
     cfg = dict(vars(args), **fits, previous_runs=others, n=dict(val=int((coh.split == "val").sum()),
                test=int((coh.split == "test").sum())), cbms_cnn_val_auroc=cnn_val_auroc,
@@ -439,12 +499,17 @@ def main(argv=None):
                image_selected_lambda=icfg["selected_lambda"], student_inputs=inputs_of(scfg),
                seeds=dict(student=scfg.get("seeds"), control=ccfg.get("seeds"), image=icfg.get("seeds")),
                student_arch=scfg.get("arch", "cbmscnn"), student_recipe=scfg.get("recipe"),
-               student_roi_size=scfg.get("roi_size"),
+               student_roi_size=scfg.get("roi_size"), student_teacher=st_teacher, main_fs=args.main_fs,
+               control_fs=args.control_fs, rows_added=list(extra_rows),
                teacher_C={fs: tcfg["feature_sets"][fs]["selected_C"] for fs in ("clinical", "clinical_emb", "full")},
                torch=torch.__version__, md5=dict(
                    cohort=cohort_md5, weights=md5(args.weights), index=md5(index_path),
                    **{f"teacher_{fs}": md5(os.path.join(args.teacher, fs, "predictions.csv"))
                       for fs in ("clinical", "clinical_emb", "full")},
+                   **({"teacher_v2": md5(os.path.join(args.teacher_v2, "longitudinal", "predictions.csv"))}
+                      if args.teacher_v2 else {}),
+                   **({"teacher_main": md5(os.path.join(st_teacher, args.main_fs, "predictions.csv"))}
+                      if "gs" in extra_rows else {}),
                    student=md5(os.path.join(args.student, "predictions_ensemble.csv")),
                    control=md5(os.path.join(args.control, "predictions_ensemble.csv")),
                    student_image=md5(os.path.join(args.student_image, "predictions_ensemble.csv"))))

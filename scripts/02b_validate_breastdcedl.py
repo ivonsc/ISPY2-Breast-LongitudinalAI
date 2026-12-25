@@ -156,7 +156,11 @@ def compare(pid, idc_root, tensors, idx, entry, meta, k=3):
                idc_center=int(r.z_center), idc_slice_rule=r.slice_rule,
                idc_phases=f"{int(r.phase_pre)},{int(r.phase_early)},{int(r.phase_late)}")
     corr = [dict(pid=pid, channel=c, slice=["z-1", "z", "z+1"][c // 3] if k == 3 else c // 3, phase=PHASES[c % 3],
-                 pearson_r=float(np.corrcoef(x[c].ravel(), cbms[c].ravel())[0, 1])) for c in range(x.shape[0])]
+                 pearson_r=float(np.corrcoef(x[c].ravel(), cbms[c].ravel())[0, 1]),
+                 # r = 1 allows any scale / offset; kinetic deltas (04b, IDC T1-T3 vs crop T0) need IDC = crop
+                 slope=float(np.polyfit(cbms[c].ravel(), x[c].ravel(), 1)[0]),
+                 intercept=float(np.polyfit(cbms[c].ravel(), x[c].ravel(), 1)[1]),
+                 max_abs_diff=float(np.abs(x[c] - cbms[c]).max())) for c in range(x.shape[0])]
     return geo, corr
 
 
