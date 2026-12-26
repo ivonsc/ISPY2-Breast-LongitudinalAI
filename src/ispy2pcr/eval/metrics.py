@@ -108,3 +108,24 @@ def summarize(model_name, y_val, p_val, y_test, p_test, n_boot=2000):
                brier=brier_score_loss(y_test, p_test))
     row.update(threshold_metrics(y_test, p_test, thr))
     return row
+
+
+# --- repeated cross-validation ---------------------------------------------------
+def corrected_resampled_ttest(diffs, n_train, n_test, alpha=0.05):
+    """Nadeau & Bengio (2003) corrected resampled t-test for J paired per-fold differences (e.g. 5 folds x 3 repeats):
+    var = (1 / J + n_test / n_train) * s^2 (s^2 = sample variance of the differences, ddof 1), t with J - 1 df.
+    n_train / n_test = (mean) sizes of the training and test parts of a fold. Returns dict(mean, sd, t, p, ci_low,
+    ci_high, J); p two-sided, CI = mean -/+ t_{1-alpha/2, J-1} * sqrt(var)."""
+    d = np.asarray(diffs, float)
+    J = len(d)
+    if J < 2:
+        raise ValueError("need at least 2 differences")
+    m, s2 = float(d.mean()), float(d.var(ddof=1))
+    se = float(np.sqrt((1 / J + n_test / n_train) * s2))
+    if se == 0:
+        t, p = (0.0, 1.0) if m == 0 else (float(np.sign(m) * np.inf), 0.0)
+    else:
+        t = m / se
+        p = float(2 * stats.t.sf(abs(t), J - 1))
+    q = float(stats.t.ppf(1 - alpha / 2, J - 1))
+    return dict(mean=m, sd=float(np.sqrt(s2)), t=float(t), p=p, ci_low=m - q * se, ci_high=m + q * se, J=J)

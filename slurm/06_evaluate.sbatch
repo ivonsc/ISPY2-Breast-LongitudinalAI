@@ -40,12 +40,22 @@ for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$STUDENT/predi
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 # Copies (never the CBMS_DIR originals) of CBMS mri_embeddings_{val,test}.csv: used by default when present.
-CBMS_EMB=${CBMS_EMB:-$(ls "$DATA_ROOT"/cbms/mri_embeddings_val.csv "$DATA_ROOT"/cbms/mri_embeddings_test.csv 2>/dev/null | tr '\n' ' ')}
+# (no `ls | tr` pipeline: with set -e / pipefail a missing file made ls fail and killed the job silently)
+if [ -z "${CBMS_EMB:-}" ]; then
+    CBMS_EMB=""
+    for f in "$DATA_ROOT"/cbms/mri_embeddings_val.csv "$DATA_ROOT"/cbms/mri_embeddings_test.csv; do
+        if [ -f "$f" ]; then CBMS_EMB="$CBMS_EMB $f"; fi
+    done
+fi
 CHECK=(--expected-cbms-val-auroc "${EXPECT_CBMS:-0.5592}")      # (c) = published CNN, checked on val before test
-[ -n "${CBMS_EMB// /}" ] && CHECK+=(--cbms-emb-csv $CBMS_EMB) || echo "WARNING: no CBMS embedding CSVs: only the val AUROC check of (c)"
-[ -n "${REASON:-}" ] && CHECK+=(--additional-run-reason "$REASON")
-[ -n "${STUDENT_TEACHER:-}" ] && CHECK+=(--student-teacher "$STUDENT_TEACHER")
-[ -n "${TEACHER_V2:-}" ] && CHECK+=(--teacher-v2 "$TEACHER_V2")
+if [ -n "${CBMS_EMB// /}" ]; then
+    CHECK+=(--cbms-emb-csv $CBMS_EMB)
+else
+    echo "WARNING: no CBMS embedding CSVs: only the val AUROC check of (c)"
+fi
+if [ -n "${REASON:-}" ]; then CHECK+=(--additional-run-reason "$REASON"); fi
+if [ -n "${STUDENT_TEACHER:-}" ]; then CHECK+=(--student-teacher "$STUDENT_TEACHER"); fi
+if [ -n "${TEACHER_V2:-}" ]; then CHECK+=(--teacher-v2 "$TEACHER_V2"); fi
 CHECK+=(--main-fs "${MAIN_FS:-full}" --control-fs "${CONTROL_FS:-clinical_emb}")
 "$PY" scripts/06_evaluate.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" --student-image "$STUDENT_IMAGE" \
     --tensors "$TENSORS" --weights "$WEIGHTS" --device cpu --run-name "${RUN_NAME:-final}" --seed "${SEED:-0}" \

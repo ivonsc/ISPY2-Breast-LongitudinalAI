@@ -40,16 +40,24 @@ for f in "$COHORT" "$TEACHER/config.json" "$STUDENT/config.json" "$CONTROL/confi
          "$META" "$WEIGHTS" "$DATA_ROOT/tensors/tensors_index.csv" "$DATA_ROOT/t0_masks/masks_index.csv"; do
     [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
-if [ -z "$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit)" ]; then
-    ZIP=$(find "$CROP" -maxdepth 2 -iname 'BreastDCEDL_spy1*.zip' -print -quit)
+# find errors (e.g. an unreadable sub-folder) must not kill the job silently under set -e / pipefail: || true, then
+# explicit checks
+MASK1=$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit 2>/dev/null || true)
+if [ -z "$MASK1" ]; then
+    ZIP=$(find "$CROP" -maxdepth 2 -iname 'BreastDCEDL_spy1*.zip' -print -quit 2>/dev/null || true)
     [ -n "$ZIP" ] || { echo "no I-SPY1 NIfTI masks and no BreastDCEDL_spy1*.zip under $CROP"; exit 1; }
     echo "=== unpacking $ZIP -> $CROP/spy1"
     mkdir -p "$CROP/spy1" && unzip -q -n "$ZIP" -d "$CROP/spy1"
+    MASK1=$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit 2>/dev/null || true)
+    [ -n "$MASK1" ] || { echo "no ISPY1_*_vis1_mask.nii.gz under $CROP after unpacking $ZIP"; exit 1; }
 fi
 # I-SPY1 crop root = parent of the folder holding the I-SPY1 masks (the I-SPY2 crop may also hold I-SPY1 DCE files
 # named ISPY1_*_spy2_*: scanning only the I-SPY1 root avoids them; index_crop also prefers the _spy1_ copy)
-CROP1=${CROP1:-$(dirname "$(dirname "$(find "$CROP" -name 'ISPY1_*_vis1_mask.nii.gz' -print -quit)")")}
-echo "I-SPY1 crop root: $CROP1 ($(find "$CROP1" -name 'ISPY1_*_vis1_*.nii.gz' | wc -l) files); ISPY1 files named _spy2_ under $CROP: $(find "$CROP" -name 'ISPY1_*_spy2_*' | wc -l)"
+CROP1=${CROP1:-$(dirname "$(dirname "$MASK1")")}
+[ -d "$CROP1" ] || { echo "I-SPY1 crop root $CROP1 is not a folder"; exit 1; }
+N1=$(find "$CROP1" -name 'ISPY1_*_vis1_*.nii.gz' 2>/dev/null | wc -l || true)
+N12=$(find "$CROP" -name 'ISPY1_*_spy2_*' 2>/dev/null | wc -l || true)
+echo "I-SPY1 crop root: $CROP1 ($N1 files); ISPY1 files named _spy2_ under $CROP: $N12"
 
 echo "=== 02c --dataset spy1 -> $T1"
 "$PY" scripts/02c_tensors_breastdcedl.py --dataset spy1 --crop "$CROP1" --out "$T1" --meta "$META" --workers 4 \
@@ -70,7 +78,7 @@ sys.exit(0 if ok.any() else 1)
 " "$M1/masks_index.csv" || { echo "no usable I-SPY1 mask in $M1/masks_index.csv: see the 02d output above"; exit 1; }
 
 REASONARG=()
-[ -n "${REASON:-}" ] && REASONARG=(--additional-run-reason "$REASON")
+if [ -n "${REASON:-}" ]; then REASONARG=(--additional-run-reason "$REASON"); fi
 echo "=== 07"
 "$PY" scripts/07_external_ispy1.py --cohort "$COHORT" --teacher "$TEACHER" --student "$STUDENT" --control "$CONTROL" --student-image "$STUDENT_IMAGE" \
     --eval06 "$EVAL06" --tensors "$T1" --masks "$M1" --ispy2-tensors "$DATA_ROOT/tensors" \
