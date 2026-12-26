@@ -244,7 +244,8 @@ def test_02d_without_patients_and_roi_frame_guard(tmp_path):
             "--dataset", "spy1", "--workers", "1", "--results", str(tmp_path / "res")]
     with pytest.raises(SystemExit, match="no patient to process"):
         step02d.main(base + ["--out", str(tmp_path / "m0"), "--pids", "ISPY1_9"])
-    assert not (tmp_path / "m0" / "masks_index.csv").exists()
+    empty = pd.read_csv(tmp_path / "m0" / "masks_index.csv")
+    assert len(empty) == 0 and list(empty.columns[:2]) == ["pid", "status"]
     assert step02d.main(base + ["--out", str(tmp_path / "m1")]) == 1               # no crop mask: failed
     mi = pd.read_csv(tmp_path / "m1" / "masks_index.csv")
     assert list(mi.columns[:2]) == ["pid", "status"] and mi.status[0].startswith("error")

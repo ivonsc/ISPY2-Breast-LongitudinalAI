@@ -16,6 +16,8 @@ _spec = importlib.util.spec_from_file_location(
 step02c = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(step02c)
 from ispy2pcr.data.idc_dicom import build_25d  # noqa: E402
+from ispy2pcr.data.breastdcedl import index_crop  # noqa: E402
+ROOT = os.path.join(HERE, "..")
 
 
 @pytest.fixture(scope="module")
@@ -82,3 +84,74 @@ def test_resume_and_idc_t0_replaced(src, tmp_path):
     step02c.main(_args(src, tmp_path))
     assert os.stat(npy).st_mtime_ns != t0
     assert list(pd.read_csv(idx_path).source) == ["breastdcedl"]
+
+
+# md5 of the fake I-SPY2 tensor (FAKE-0, crop files dce_aqc_0/2/5) built by the code BEFORE the I-SPY1 acq<k> naming
+# was added (commit 1fb5ca5, 2026-12-26): the I-SPY2 tensors must not change.
+FAKE0_MD5 = "41912e55f7ebbf6126cbec5126be5633"
+
+
+def _md5(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def _spy1_copy(src, tmp, phases=(0, 2, 5)):
+    """FAKE-0 renamed as an I-SPY1 patient with the Zenodo ordinal names acq0-2 (folders spt1_dce / spy1_mask)."""
+    import shutil
+    root = tmp / "BreastDCEDL_spy1"
+    (root / "spt1_dce").mkdir(parents=True)
+    (root / "spy1_mask").mkdir()
+    crop = os.path.join(src, "crop")
+    for k, p in enumerate(phases):
+        shutil.copy(os.path.join(crop, "crop_min_dce", f"FAKE-0_spy2_vis1_dce_aqc_{p}.nii.gz"),
+                    root / "spt1_dce" / f"ISPY1_9001_spy1_vis1_acq{k}.nii.gz")
+    shutil.copy(os.path.join(crop, "crop_min_mask", "FAKE-0_spy2_vis1_mask.nii.gz"),
+                root / "spy1_mask" / "ISPY1_9001_spy1_vis1_mask.nii.gz")
+    (root / "spt1_dce" / "desktop.ini").write_text("")
+    meta = pd.read_csv(os.path.join(src, "fake_meta.csv"))
+    m1 = meta[meta.pid == "FAKE-0"].assign(pid="ISPY1_9001", dataset="spy1")
+    pd.concat([meta, m1]).to_csv(tmp / "meta.csv", index=False)
+    return root, tmp / "meta.csv"
+
+
+def test_ispy2_tensors_unchanged(src, tmp_path):
+    assert step02c.main(_args(src, tmp_path, "--no-qc")) == 0
+    assert _md5(tmp_path / "t" / "FAKE-0_T0.npy") == FAKE0_MD5
+    idx = pd.read_csv(tmp_path / "t" / "tensors_index.csv")
+    assert "crop_naming" not in idx and idx.phases_requested.tolist() == ["0,2,5"]
+    e = index_crop(src)["FAKE-0"]
+    assert set(e) == {"dce", "mask"} and sorted(e["dce"]) == [0, 2, 5]
+
+
+def test_ispy1_ordinal_acq_names(src, tmp_path):
+    """acq<k> = k-th of (pre, post_early, post_late): the renamed copy gives the I-SPY2 tensor bit for bit."""
+    root, meta = _spy1_copy(src, tmp_path)
+    e = index_crop(str(root), dataset="spy1")["ISPY1_9001"]
+    assert sorted(e["acq"]) == [0, 1, 2] and e["dce"] == {}
+    out = tmp_path / "t1"
+    assert step02c.main(["--crop", str(root), "--out", str(out), "--meta", str(meta), "--dataset", "spy1",
+                         "--workers", "1", "--no-qc", "--results", str(tmp_path / "r")]) == 0
+    assert _md5(out / "ISPY1_9001_T0.npy") == FAKE0_MD5
+    idx = pd.read_csv(out / "tensors_index.csv")
+    assert idx.crop_naming.tolist() == ["acq_ordinal"] and idx.phases_requested.tolist() == ["0,2,5"]
+    # 02d on the same I-SPY1 copy: a matching mask, pid column present
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("step02d", os.path.join(ROOT, "scripts", "02d_t0_masks.py"))
+    step02d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(step02d)
+    assert step02d.main(["--crop", str(root), "--tensors", str(out), "--meta", str(meta), "--dataset", "spy1",
+                         "--out", str(tmp_path / "m1"), "--workers", "1", "--results", str(tmp_path / "r")]) == 0
+    mi = pd.read_csv(tmp_path / "m1" / "masks_index.csv")
+    assert mi.pid.tolist() == ["ISPY1_9001"] and mi.status.tolist() == ["ok"] and mi.tensor_match.all()
+
+
+def test_ispy1_missing_acq_fails_with_pid(src, tmp_path):
+    root, meta = _spy1_copy(src, tmp_path)
+    os.remove(root / "spt1_dce" / "ISPY1_9001_spy1_vis1_acq2.nii.gz")
+    out = tmp_path / "t1"
+    assert step02c.main(["--crop", str(root), "--out", str(out), "--meta", str(meta), "--dataset", "spy1",
+                         "--workers", "1", "--no-qc", "--results", str(tmp_path / "r")]) == 1
+    idx = pd.read_csv(out / "tensors_index.csv")
+    assert idx.status.iloc[0].startswith("error") and "acq[0, 1] != acq0, acq1, acq2" in idx.status.iloc[0]

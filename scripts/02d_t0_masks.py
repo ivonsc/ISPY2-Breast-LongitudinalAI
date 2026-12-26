@@ -18,9 +18,9 @@
 #          cy, cx = ROI centre, roi_fallback, bbox, tensor_match, status);
 #          results/02d_t0_masks/<run_name>/{config.json, summary.csv}
 # Exit code 1 if any patient failed or its tensor does not match (a roi_fallback is not a failure).
-# No patient to process (no ok BreastDCEDL T0 tensor of --dataset in --tensors): refused with counts, and no
-# masks_index.csv is written (2026-12-26: before, a header-only file without pid was left behind and step 07 failed
-# later with KeyError 'pid'). masks_index.csv always has the columns INDEX_COLS (pid, status first).
+# No patient to process (no ok BreastDCEDL T0 tensor of --dataset in --tensors): refused with counts, and
+# masks_index.csv is written with its columns but no rows (2026-12-26: before, a header-only file without pid was
+# left behind and step 07 failed later with KeyError 'pid'). masks_index.csv always has the columns INDEX_COLS (pid, status first).
 
 # %%
 import argparse
@@ -92,12 +92,14 @@ def main(argv=None):
     if args.pids:
         pids = [p for p in pids if p in set(args.pids)]
     if not pids:
+        os.makedirs(args.out, exist_ok=True)        # replace any stale header-only index: full columns, no rows
+        pd.DataFrame(columns=INDEX_COLS).to_csv(os.path.join(args.out, "masks_index.csv"), index=False)
         st = index[index.visit == "T0"].groupby(["source", "status"]).size() if len(index) else "empty index"
         raise SystemExit(f"no patient to process: {len(meta)} {args.dataset} patients in --meta, {len(t0)} ok "
                          f"BreastDCEDL T0 rows in {args.tensors}/tensors_index.csv, {len(set(t0.pid) & set(meta.index))} "
                          f"in both (e.g. meta {sorted(meta.index)[:2]}, index {sorted(t0.pid)[:2]}). T0 rows by "
                          f"source / status:\n{st}\nRun 02c --dataset {args.dataset} into --tensors first. "
-                         "masks_index.csv not written.")
+                         "masks_index.csv has no rows.")
     crop = index_crop(args.crop, dataset=args.dataset)
     os.makedirs(args.out, exist_ok=True)
     run_dir = os.path.join(args.results, "02d_t0_masks", args.run_name)
