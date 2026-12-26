@@ -57,6 +57,17 @@ echo "=== 02c --dataset spy1 -> $T1"
 echo "=== 02d --dataset spy1 -> $M1"
 "$PY" scripts/02d_t0_masks.py --dataset spy1 --crop "$CROP1" --tensors "$T1" --meta "$META" --out "$M1" \
     --workers 4 --run-name ispy1 || echo "WARNING: 02d reported failed I-SPY1 masks (excluded and listed by 07)"
+# usable masks (ok and tensor_match) vs failed, listed with their reason; stop here if there is none
+"$PY" -c "
+import sys, pandas as pd
+m = pd.read_csv(sys.argv[1])
+ok = (m.status == 'ok') & m.tensor_match.astype('boolean').fillna(False)
+print(f'I-SPY1 masks: {len(m)} patients, {int(ok.sum())} usable, {int((~ok).sum())} failed')
+if (~ok).any():
+    print(m.loc[~ok, ['pid', 'status', 'tensor_match']].to_string(index=False))
+    print(m.loc[~ok, 'status'].str.split(':').str[:2].str.join(':').value_counts().to_string())
+sys.exit(0 if ok.any() else 1)
+" "$M1/masks_index.csv" || { echo "no usable I-SPY1 mask in $M1/masks_index.csv: see the 02d output above"; exit 1; }
 
 REASONARG=()
 [ -n "${REASON:-}" ] && REASONARG=(--additional-run-reason "$REASON")

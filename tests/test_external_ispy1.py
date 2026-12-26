@@ -229,3 +229,28 @@ def test_seed_must_match_step06(setup):
         step07.main([*[c for c in common if c not in ("--n-boot", "50")], "--n-boot", "10",
                      "--eval06", str(root / "res" / "06_evaluate" / "final"), "--tensors", str(root / "t1"),
                      "--masks", str(root / "m1"), "--ispy2-tensors", str(root / "t2"), "--ispy2-masks", str(root / "m2")])
+
+
+def test_02d_without_patients_and_roi_frame_guard(tmp_path):
+    """02d with no patient to process refuses and writes no masks_index.csv (job 4319371: a header-only file
+    without pid made 07 fail with KeyError); every-patient-failed still writes pid / status; 07 explains."""
+    step02d = _load("step02d", "02d_t0_masks.py")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "crop").mkdir()
+    pd.DataFrame(dict(pid=["ISPY1_1"], visit="T0", status="ok", source="breastdcedl")).to_csv(
+        tmp_path / "t" / "tensors_index.csv", index=False)
+    pd.DataFrame(dict(pid=["ISPY1_1"], dataset="spy1")).to_csv(tmp_path / "meta.csv", index=False)
+    base = ["--crop", str(tmp_path / "crop"), "--tensors", str(tmp_path / "t"), "--meta", str(tmp_path / "meta.csv"),
+            "--dataset", "spy1", "--workers", "1", "--results", str(tmp_path / "res")]
+    with pytest.raises(SystemExit, match="no patient to process"):
+        step02d.main(base + ["--out", str(tmp_path / "m0"), "--pids", "ISPY1_9"])
+    assert not (tmp_path / "m0" / "masks_index.csv").exists()
+    assert step02d.main(base + ["--out", str(tmp_path / "m1")]) == 1               # no crop mask: failed
+    mi = pd.read_csv(tmp_path / "m1" / "masks_index.csv")
+    assert list(mi.columns[:2]) == ["pid", "status"] and mi.status[0].startswith("error")
+    with pytest.raises(SystemExit, match="no ok mask"):
+        step07.roi_frame(["ISPY1_1"], str(tmp_path / "t"), str(tmp_path / "m1"))
+    (tmp_path / "m2").mkdir()
+    (tmp_path / "m2" / "masks_index.csv").write_text("tensor_match,roi_fallback,bbox_h,bbox_w,area_px\n")
+    with pytest.raises(SystemExit, match="no pid / status"):
+        step07.roi_frame(["ISPY1_1"], str(tmp_path / "t"), str(tmp_path / "m2"))

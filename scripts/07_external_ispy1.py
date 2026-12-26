@@ -115,7 +115,14 @@ def roi_frame(pids, tensors, masks):
     """pid, path, cy, cx, roi_fallback for patients with an ok T0 tensor (BreastDCEDL) and a matching mask."""
     idx = pd.read_csv(os.path.join(tensors, "tensors_index.csv"))
     ok = set(idx[(idx.visit == "T0") & (idx.status == "ok") & (idx.source == "breastdcedl")].pid)
-    mi = pd.read_csv(os.path.join(masks, "masks_index.csv")).set_index("pid")
+    path = os.path.join(masks, "masks_index.csv")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} not found: run 02d --dataset ... --out {masks} (see the 02d section of the log)")
+    mi = pd.read_csv(path)
+    if "pid" not in mi or "status" not in mi or not (mi.status == "ok").any():
+        raise SystemExit(f"{path} has no pid / status columns or no ok mask (columns {list(mi)}, {len(mi)} rows): 02d "
+                         "processed no patient or all failed (see the 02d section of the log); rerun 02d")
+    mi = mi.set_index("pid")
     if "roi_fallback" not in mi:
         raise SystemExit(f"{masks}/masks_index.csv predates the ROI fallback: rerun 02d")
     good = mi[(mi.status == "ok") & mi.tensor_match.astype("boolean").fillna(False)].index

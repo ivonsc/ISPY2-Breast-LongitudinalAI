@@ -18,6 +18,9 @@
 #          cy, cx = ROI centre, roi_fallback, bbox, tensor_match, status);
 #          results/02d_t0_masks/<run_name>/{config.json, summary.csv}
 # Exit code 1 if any patient failed or its tensor does not match (a roi_fallback is not a failure).
+# No patient to process (no ok BreastDCEDL T0 tensor of --dataset in --tensors): refused with counts, and no
+# masks_index.csv is written (2026-12-26: before, a header-only file without pid was left behind and step 07 failed
+# later with KeyError 'pid'). masks_index.csv always has the columns INDEX_COLS (pid, status first).
 
 # %%
 import argparse
@@ -32,6 +35,10 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from ispy2pcr.data.breastdcedl import build_25d_crop, index_crop  # noqa: E402
 from ispy2pcr.data.roi import centroid  # noqa: E402
+
+
+INDEX_COLS = ["pid", "status", "tensor_match", "h", "w", "area_px", "z_center", "z_start", "z_end", "cy", "cx",
+              "roi_fallback", "roi_centre", "y_min", "y_max", "x_min", "x_max", "bbox_h", "bbox_w"]
 
 
 def one(job):
@@ -84,6 +91,13 @@ def main(argv=None):
     pids = sorted(set(t0.pid) & set(meta.index))
     if args.pids:
         pids = [p for p in pids if p in set(args.pids)]
+    if not pids:
+        st = index[index.visit == "T0"].groupby(["source", "status"]).size() if len(index) else "empty index"
+        raise SystemExit(f"no patient to process: {len(meta)} {args.dataset} patients in --meta, {len(t0)} ok "
+                         f"BreastDCEDL T0 rows in {args.tensors}/tensors_index.csv, {len(set(t0.pid) & set(meta.index))} "
+                         f"in both (e.g. meta {sorted(meta.index)[:2]}, index {sorted(t0.pid)[:2]}). T0 rows by "
+                         f"source / status:\n{st}\nRun 02c --dataset {args.dataset} into --tensors first. "
+                         "masks_index.csv not written.")
     crop = index_crop(args.crop, dataset=args.dataset)
     os.makedirs(args.out, exist_ok=True)
     run_dir = os.path.join(args.results, "02d_t0_masks", args.run_name)
@@ -97,10 +111,7 @@ def main(argv=None):
             rows = list(ex.map(one, jobs, chunksize=8))
     else:
         rows = [one(j) for j in jobs]
-    res = pd.DataFrame(rows)
-    for c in ("tensor_match", "roi_fallback", "bbox_h", "bbox_w", "area_px"):
-        if c not in res:
-            res[c] = np.nan
+    res = pd.DataFrame(rows).reindex(columns=INDEX_COLS)        # fixed columns, even if every patient failed
     res.to_csv(os.path.join(args.out, "masks_index.csv"), index=False)
     match = res.tensor_match.astype("boolean").fillna(False).astype(bool)
     bad = res[(res.status != "ok") | ~match]
