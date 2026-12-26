@@ -73,11 +73,12 @@ def test_full_run(data, capsys):
     assert list(t.index) == ["a", "b", "g", "d", "e", "f", "img", "cnn"]
     # students: last-epoch per-seed train AUROC (0.6 + 0.2 + 0.005), val of the ensemble from val rows only
     assert t.train_insample["d"] == pytest.approx(0.805) and t.n_seeds["d"] == 2 and t.lam["f"] == 0.5
+    assert np.isnan(t.gap_train_insample_val["d"]) and t.gap_seed["d"] == pytest.approx(0.805 - 0.55)
     assert t.lam["e"] == 0.0 and np.isnan(t.train_oof["d"]) and 0 <= t.val["d"] <= 1
     # LRs: OOF from step 04, in-sample >= OOF typically; step-08 columns filled
     for m in ("a", "b", "g"):
         assert 0 <= t.train_oof[m] <= 1 and 0 <= t.train_insample[m] <= 1
-    assert t.cv08_n_folds["a"] == 4 and not np.isnan(t.cv08_train_insample["d"]) and not np.isnan(t.cv08_train_oof["g"])
+    assert t.cv08_n_folds["a"] == 4 and not np.isnan(t.cv08_train_insample_seed_mean["d"]) and not np.isnan(t.cv08_train_oof["g"])
     assert np.isnan(t.cv08_test_mean["img"]) and not np.isnan(t.curve100_rep0_test_mean["img"])
     assert np.isnan(t.cv08_test_mean["cnn"]) and "NOT REPRODUCED" in t.note["cnn"]        # random weights
     L = pd.read_csv(out / "learning_curves.csv")

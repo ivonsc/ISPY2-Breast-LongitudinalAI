@@ -10,7 +10,9 @@
 #     no OOF; val = predictions_ensemble.csv, the seed ensemble) and cnn the published CBMS CNN (in-sample train and
 #     val computed here from weights.pt on the 256-px T0 tensors, as step 06; val must be 0.5592 +/- 0.002). Columns of
 #     step 08 (results/08_repeated_cv/<run>): outer-test AUROC mean / SD over the 15 folds, train in-sample of the
-#     students (mean of the per-seed last-epoch train AUROC) and inner-OOF AUROC of the teachers (b, g). NO TEST
+#     students (cv08_train_insample_seed_mean: per-seed last-epoch train AUROC) and inner-OOF AUROC of the teachers
+#     (b, g). Gaps: gap_train_insample_val for the LRs; for the students gap_seed = per-seed train - per-seed val
+#     (history.csv), never per-seed train - ensemble val. curve100_*: repeat 0 at 100 % (ensemble, part 2). NO TEST
 #     prediction or label of the predefined split is read (test rows are dropped on reading).
 # (2) curves: learning curves in the step-08 framework, repeat 0 only (partition seed 0, the same 5 outer folds as
 #     08, checked against its partition.csv when --cv08 is given): each outer-train part is subsampled to 25 / 50 /
@@ -91,6 +93,7 @@ HGB_GRID = [dict(max_depth=d, max_iter=n) for d in (2, 3) for n in (50, 100, 200
 CBMS_VAL_AUROC = 0.5592
 CODE = ["09_bias_variance.py"] + step08.CODE
 SAME = ["cohort", "tensors", "masks", "embeddings", "lambda_full", "lambda_image", "fractions", "subsample_seed",
+        "partition_seeds",
         "folds", "inner_folds", "seeds", "recipe", "reg_epochs", "roi_size", "resnet_weights", "lr", "clin_lr",
         "batch_size", "c_grid", "pca_components", "ftv_eps", "temperature", "seed", "expected_visits",
         "allow_incomplete"]
@@ -187,7 +190,7 @@ def cv08_columns(run):
         for mid, name in step08.MODELS:
             g = sd[sd.model == name]
             if len(g):
-                cols[mid]["cv08_train_insample"] = float(g.drop_duplicates(["rep", "fold", "seed"])
+                cols[mid]["cv08_train_insample_seed_mean"] = float(g.drop_duplicates(["rep", "fold", "seed"])
                                                          .train_auroc_last.mean())
     infos = [read_json(os.path.join(fdir, f)) for f in sorted(os.listdir(fdir)) if f.endswith(".json")]
     for mid, fs in (("b", "clinical_emb"), ("g", "full")):
@@ -214,13 +217,16 @@ def build_table(df, args, device, curves_summary=None):
     if t.empty:
         return t
     cv = cv08_columns(args.cv08)
-    for c in ("cv08_test_mean", "cv08_test_sd", "cv08_n_folds", "cv08_train_insample", "cv08_train_oof"):
+    for c in ("cv08_test_mean", "cv08_test_sd", "cv08_n_folds", "cv08_train_insample_seed_mean", "cv08_train_oof"):
         t[c] = [cv.get(m, {}).get(c, np.nan) for m in t.id]
     if curves_summary is not None:          # repeat 0 at 100 %: the only step-08-framework value of img
         full = curves_summary[np.isclose(curves_summary.fraction, 1.0)].set_index("id")
         t["curve100_rep0_test_mean"] = [full.test_auroc_mean.get(m, np.nan) for m in t.id]
-        t["curve100_rep0_train_insample"] = [full.train_auroc_mean.get(m, np.nan) for m in t.id]
-    t["gap_train_insample_val"] = t.train_insample - t.val
+        t["curve100_rep0_train_insample_ensemble"] = [full.train_auroc_mean.get(m, np.nan) for m in t.id]
+    # students: train_insample is the per-seed mean (history.csv) -> compare it with the per-seed val mean (gap_seed);
+    # gap_train_insample_val mixes per-seed train with the ensemble val (understates the gap): LRs only
+    t["gap_train_insample_val"] = np.where(t.n_seeds.isna(), t.train_insample - t.val, np.nan)
+    t["gap_seed"] = t.train_insample - t.val_seed_mean
     t["gap_train_oof_val"] = t.train_oof - t.val
     return t
 
@@ -564,8 +570,9 @@ def main(argv=None):
         table = build_table(df, args, device, curves_summary)
         table.to_csv(os.path.join(out, "table.csv"), index=False)
         print("\ntrain vs val vs step 08 (AUROC):")
-        show = [c for c in ("id", "train_insample", "train_oof", "val", "cv08_test_mean", "cv08_train_insample",
-                            "curve100_rep0_test_mean", "gap_train_insample_val") if c in table]
+        show = [c for c in ("id", "train_insample", "train_oof", "val", "val_seed_mean", "cv08_test_mean",
+                            "cv08_train_insample_seed_mean", "curve100_rep0_test_mean", "gap_train_insample_val",
+                            "gap_seed") if c in table]
         print(table[show].round(3).to_string(index=False) if len(table) else "(no run given)")
     print(f"-> {out}")
     return table, curves_summary
