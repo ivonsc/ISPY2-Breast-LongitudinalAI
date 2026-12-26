@@ -102,7 +102,8 @@ def test_full_run(xdata, capsys):
     assert "comparisons and E5 wait" in capsys.readouterr().out
     run08(xdata, "cv")
     summ, comp, subs = run(xdata, "x")
-    assert "4 already done" in capsys.readouterr().out
+    log = capsys.readouterr().out
+    assert "4 already done" in log and "last visit used: T3 " in log and "none (masked)" in log
     out = xdata / "res" / "08b_exploratory" / "x"
     assert list(summ.id) == ["a", "d", "e", "f", "g", "E1", "E2"]
     fam = comp[comp.family == "holm"]

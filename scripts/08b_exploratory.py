@@ -461,6 +461,11 @@ def main(argv=None):
     todo = [p for p in plan if not os.path.exists(os.path.join(folds_dir, f"rep{p[0]}_fold{p[1]}.csv"))]
     print(f"{len(df)} patients, {cfg['n_aux_targets']} with an FTV-reduction target | {len(plan)} outer folds "
           f"(= step 08, checked), {len(plan) - len(todo)} already done | {device}", flush=True)
+    lv = cfg["aux_last_visit_counts"]
+    print("FTV-reduction target, last visit used: " + ", ".join(f"{v} {lv.get(v, 0)}" for v in ("T3", "T2", "T1"))
+          + f", none (masked) {lv.get('none', 0)}; r clipped to [{RED_CLIP[0]:g}, {RED_CLIP[1]:g}]: "
+          f"{int((df.ftv_reduction <= RED_CLIP[0]).sum())} at the lower bound, "
+          f"{int((df.ftv_reduction >= RED_CLIP[1]).sum())} at 1 (FTV 0 at the last visit)", flush=True)
     arrays = step08.roi_arrays(df, args.roi_size) if todo else None
     durations = []
     for n_new, (r, k, a, b) in enumerate(todo):
